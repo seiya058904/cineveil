@@ -8,6 +8,8 @@
 //! - During active playback when controls auto-hide, the overlay hides cleanly so `libmpv`
 //!   presents unobstructed (zero overlay GPU cost, zero HDR color interference).
 
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
 mod ipc;
 
 use std::collections::HashMap;

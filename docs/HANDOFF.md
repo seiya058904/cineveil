@@ -1,21 +1,30 @@
 # Cineveil Session Handoff
 
-## Current Snapshot
+## Delivery Status: Complete (All Stages 0–6 Verified)
 
-- **Branch**: `main`
-- **Last Verified Commit**: `cc7fc1c` (Stage 4) -> Stage 5 gate commit immediately next
-- **Current Stage**: Stage 5 complete & verified -> entering **Stage 6 (Verified Windows x64 Portable Release)**
-- **Checks Verified**:
-  - `cargo fmt --all -- --check`: PASS
-  - `cargo clippy --workspace --all-targets -- -D warnings`: PASS
-  - `cargo test --workspace`: 49/49 PASS (`cineveil-core`: 43, `cineveil-platform`: 3, `cineveil-app`: 2 security/icon guards, `cineveil-engine`: 1 live `libmpv`)
-  - `scripts/bench_cineveil.ps1`: PASS (`init 271.4ms`, `4K first frame 487.8ms`, `wv_cpu 46.8ms -> 0.0ms`, `0` dropped frames)
-  - `stage5_stress`: PASS (50× seek storm, 20× multi-codec/corrupt cycle, corrupt subs, 474-char `\\?\` long path, 94.4ms clean shutdown)
+- **Branch**: `main` (local commits only — not pushed to any remote without explicit authorization)
+- **Stage Commits**:
+  - Stage 0 (`4beb233`): Upstream archaeology & 11 behavioral contracts
+  - Stage 1 (`387d6f3`): Native `libmpv` GPU playback & DirectComposition owned overlay prototype
+  - Stage 2 (`2813a55`): Engine-agnostic Rust core, SQLite WAL persistence + corruption salvage, oracle/`proptest` suites
+  - Stage 3 (`a794085`): Independent Cineveil cinema UI & real 4K 175% DPI visual verification
+  - Stage 4 (`cc7fc1c`): Windows-first daily workflows, bounded LRU thumbnail cache, neighbor auto-enqueue, native Win32 dialogs/keys/HKCU associations
+  - Stage 5 (`cb49493`): Measured idle/IPC/WebView2 optimizations, reproducible benchmarks, adversarial stress & security audit
+  - Stage 6 *(final commit)*: Verified Windows x64 Portable ZIP (`release-out/Cineveil-0.1.0-windows-x64-portable.zip`, `47.96 MiB`), clean-env launch verification, English README, user guide, third-party notices, real screenshots, Windows CI workflow
 
-## Final Stage Actions (Stage 6 — Portable Release Delivery)
+## Local Portable Release Artifact (Gitignored)
 
-1. Generate clean, high-resolution, real Cineveil UI screenshots (`docs/screenshots/`: Home with cached thumbnails, Immersive Cinema Player HUD over synthetic ambient media, Settings modal) — strictly ZERO upstream/reference images!
-2. Write final English `README.md`, `docs/USER_GUIDE.md`, `docs/BUILD_AND_REPRODUCE.md`, `THIRD_PARTY_NOTICES.md` (with pinned `libmpv-2.dll` `20261204-git-97f1d50712` source URL/SHA-256 and Cargo dependency license attribution), and lean `.github/workflows/ci.yml` (`fmt`, `clippy -D warnings`, `test --workspace`, `build --release`).
-3. Write `scripts/package_portable.ps1` to assemble `release-out/Cineveil-0.1.0-windows-x64-portable.zip` (gitignored) containing `cineveil.exe`, `libmpv-2.dll`, `portable.flag`, `LICENSE`, `THIRD_PARTY_NOTICES.md`, `README.md`, `USER_GUIDE.md`, plus `SHA256SUMS.txt`.
-4. **Clean-Environment Launch Test**: Extract the ZIP into a completely isolated temp directory outside the repo (no `vendor/`), launch `cineveil.exe --file <sample> --auto-exit 4`, verify `data/cineveil.db` + `data/settings.json` + `data/thumbs/` + `data/webview2/` created cleanly, `vo=gpu-next`, `hwdec=d3d11va`, `dropped=0`, exit code `0`!
-5. Run final workspace verification (`fmt`, `clippy`, `test`, `git status` clean) and commit `release: prepare verified Windows portable distribution`.
+- `release-out/Cineveil-0.1.0-windows-x64-portable.zip` (`47.96 MiB`, SHA-256 `8b450c8bfb4ad1a5b7278f76591fdcb18424dc4ddf71c253b200e445be6113a1`)
+- `release-out/SHA256SUMS.txt`
+
+## Verification Summary
+
+- `cargo fmt --all -- --check`: PASS
+- `cargo clippy --workspace --all-targets -- -D warnings`: PASS (0 warnings)
+- `cargo test --workspace`: PASS (49/49)
+- Clean-env portable ZIP launch (`package_portable.ps1 -VerifyCleanMedia`): PASS (`exit=0`, `vo=gpu-next`, `d3d11va`, `dropped=0`, `overlay_hidden=true`, zero stray WebView2 folders)
+
+## Honest Unverified Boundaries
+
+- Physical HDR monitor output toggle mode (4K 10-bit PQ decode & `libplacebo` tone-mapping verified; physical HDR display pass-through unverified on current session).
+- Live side-by-side runtime comparison with Screenbox UWP (Screenbox UWP is not installed and `.NET SDK` is absent on this host).

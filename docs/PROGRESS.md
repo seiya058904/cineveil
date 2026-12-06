@@ -11,8 +11,27 @@
 | **Stage 2** | Typed Rust Core & Persistence Rebuild | **Completed** | `2813a55` | All 11 contracts implemented in `cineveil-core` + `PlaybackBackend` for `MpvEngine`; 41/41 tests passing (oracle, `proptest`, SQLite page-corruption salvage, live `libmpv` integration) |
 | **Stage 3** | Independent Cinematic UI & Interaction | **Completed** | `a794085` | Zero-dependency embedded HTML/CSS/JS cinema HUD (`cineveil://`), original Cineveil SVG identity, live 4K 175% DPI visual verification across 8 states (0 dropped frames); caught & fixed telemetry modal IPC recursion and 6 visual polish defects |
 | **Stage 4** | Windows-First Daily Playback Workflows | **Completed** | `cc7fc1c` | Bounded on-disk LRU `ThumbnailCache` (`64 MiB` / `256` files) with lazy `libmpv` JPEG capture & `/thumb/<key>.jpg` protocol, single-file neighbor auto-enqueue, original 48×48 Cineveil window icon, incremental library pagination, recent duration badges, Win32/desktop/thumbnail unit tests (47/47 passing), `docs/FEATURE_MATRIX.md` |
-| **Stage 5** | Performance Optimization & Adversarial Audit | **Completed** (pending commit) | *(next)* | Reproducible `scripts/bench_cineveil.ps1` & `stage5_stress`; fixed `ControlFlow` timer starvation, implemented event-driven `ControlFlow::Wait` + zero-IPC hidden HUD + lean WebView2 (`wv_cpu_delta` during 4K hidden playback `46.8ms -> 0.0ms`, total WS `-24.6 to -51.5 MB`, 4K first frame `487.8ms` median); passed 50x seek storm, 20x codec/corrupt cycle, 474-char `\\?\` long path, corrupt subs, XSS/offline static guards (49/49 tests); wrote `docs/PERFORMANCE_REPORT.md` |
-| **Stage 6** | Verified Windows x64 Portable Release | Pending | — | Self-contained portable ZIP + DLLs, SHA-256, clean-env launch check, third-party notices, CI workflow, user guide & real screenshots |
+| **Stage 5** | Performance Optimization & Adversarial Audit | **Completed** | `cb49493` | Reproducible `scripts/bench_cineveil.ps1` & `stage5_stress`; fixed `ControlFlow` timer starvation, event-driven `ControlFlow::Wait` + zero-IPC hidden HUD + lean WebView2 (`wv_cpu_delta` `46.8ms -> 0.0ms`, WS `-24.6 to -51.5 MB`, 4K first frame `487.8ms` median); passed 50x seek storm, 20x codec/corrupt cycle, 474-char `\\?\` long path, corrupt subs, XSS/offline static guards (49/49 tests); `docs/PERFORMANCE_REPORT.md` |
+| **Stage 6** | Verified Windows x64 Portable Release | **Completed** (pending commit) | *(next)* | Release GUI binary (`windows_subsystem = "windows"`, `5.16 MiB`), `scripts/package_portable.ps1` -> `Cineveil-0.1.0-windows-x64-portable.zip` (`47.96 MiB`) + `SHA256SUMS.txt`, verified clean-env isolated launch (`exit=0`, `vo=gpu-next`, `d3d11va`, `dropped=0`, `overlay_hidden=true`, isolated `data/{cineveil.db,settings.json,webview2,thumbs}`), English `README.md`, `THIRD_PARTY_NOTICES.md`, `docs/{USER_GUIDE,BUILD_AND_REPRODUCE}.md`, 3 real synthetic-media screenshots in `docs/screenshots/`, `.github/workflows/ci.yml` |
+
+## Stage 6 Verification Ledger
+
+- **Portable Distribution (`release-out/`, gitignored)**:
+  - Archive: `Cineveil-0.1.0-windows-x64-portable.zip` (**47.96 MiB**), SHA-256: `8b450c8bfb4ad1a5b7278f76591fdcb18424dc4ddf71c253b200e445be6113a1`
+  - `cineveil.exe` (stripped Thin LTO, `windows_subsystem = "windows"`): SHA-256 `a2307d597473e0226d1eedc9af6f829d034e21e3b113d191d00eb92f007c5f7b`
+  - `libmpv-2.dll` (`20261204-git-97f1d50712`): SHA-256 `c9df787df3da482524d5156819b5dbd348fc7daa9b93f2d35f5dad234b1eb1ea`
+- **Clean-Environment Isolated Launch Test**:
+  - Extracted ZIP to fresh `%TEMP%\cineveil-clean-verify-*` outside repo with `CINEVEIL_LIBMPV_PATH` unset and no `vendor/`.
+  - Played 4K HEVC 10-bit clip: `exit=0`, `vo=gpu-next`, `hwdec=d3d11va`, `3840x2160`, `dropped=0`, `overlay_hidden=true`.
+  - Verified isolated portable data hygiene: `data/cineveil.db=True`, `data/settings.json=True`, `data/webview2=True`, `data/thumbs=1`, `stray_wv2_next_to_exe=False`.
+- **Documentation, Licensing & CI**:
+  - English [README.md](../README.md), [THIRD_PARTY_NOTICES.md](../THIRD_PARTY_NOTICES.md), [docs/USER_GUIDE.md](USER_GUIDE.md), [docs/BUILD_AND_REPRODUCE.md](BUILD_AND_REPRODUCE.md), [docs/FEATURE_MATRIX.md](FEATURE_MATRIX.md), [docs/PERFORMANCE_REPORT.md](PERFORMANCE_REPORT.md), `.github/workflows/ci.yml`.
+  - Real Cineveil synthetic-media screenshots verified in `docs/screenshots/` (`cineveil-player-hud.png`, `cineveil-home-recent.png`, `cineveil-settings.png`); zero reference or copyrighted imagery shipped.
+- **Final Workspace Checks**:
+  - `cargo fmt --all -- --check`: PASS
+  - `cargo clippy --workspace --all-targets -- -D warnings`: PASS (0 warnings)
+  - `cargo test --workspace`: PASS (49/49)
+  - Clean `git status`: zero binaries, DLLs, ZIPs, logs, or test media tracked.
 
 ## Stage 5 Verification Ledger
 
