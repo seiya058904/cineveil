@@ -1,0 +1,47 @@
+# Rust build artifacts
+/target/
+**/target/
+**/*.rs.bk
+Cargo.lock.bak
+
+# Frontend / Node build artifacts (if used)
+node_modules/
+dist/
+.vite/
+
+# Local test media, runtime caches, logs, portable bundles
+/tmp/
+/scratch/
+/release-out/
+/vendor/
+*.mp4
+*.mkv
+*.webm
+*.avi
+*.mov
+*.mp3
+*.flac
+*.wav
+*.srt
+*.ass
+*.vtt
+*.db
+*.db-wal
+*.db-shm
+*.db.corrupt*
+*.log
+*.zip
+*.dll
+*.pdb
+
+# Keep intentional checked-in docs/assets/icons explicitly
+!docs/**/*.png
+!assets/**/*.svg
+!assets/**/*.ico
+!assets/**/*.png
+
+# OS / Editor
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/

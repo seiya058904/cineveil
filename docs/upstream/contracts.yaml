@@ -1,0 +1,405 @@
+# Cineveil Machine-Readable Behavioral Contracts
+# Schema mandated by TASK.md Stage 0.
+# Upstream commit: huynhsontung/Screenbox@872c85e14556ba7b1cd354996e93438186253c4f
+
+contracts:
+  - id: PLAYBACK-RESUME-001
+    source:
+      commit: 872c85e14556ba7b1cd354996e93438186253c4f
+      paths:
+        - Screenbox.Core/Services/PlaybackProgressTracker.cs
+        - Screenbox.Core/ViewModels/SeekBarViewModel.cs
+        - Screenbox.Core/Services/DatabaseService.PlaybackProgress.cs
+      symbols:
+        - PlaybackProgressTracker.UpdateProgress
+        - PlaybackProgressTracker.GetPosition
+        - PlaybackProgressTracker.RemovePosition
+        - SeekBarViewModel.UpdateProgress
+        - SeekBarViewModel.RestoreLastPosition
+      evidence: verified
+    intent: 恢复媒体上次播放位置并按安全边界更新或清除进度记录
+    preconditions:
+      - PersistPlaybackPosition 设置为 true
+      - 媒体自然时长 NaturalDuration > 60s
+    inputs:
+      - location (媒体路径或规范化 URI)
+      - position (当前播放时间戳)
+      - natural_duration (媒体总时长)
+      - elapsed_since_last_update (距上次写入的时间间隔)
+      - restore_auto (RestorePlaybackPosition 布尔配置)
+    state_transitions:
+      - "position > 30s && position + 10s < natural_duration && elapsed > 3s -> upsert LRU(capacity=64)"
+      - "position > 5s && !(position > 30s && position + 10s < natural_duration) && elapsed > 3s -> remove saved progress"
+      - "position <= 5s -> keep existing saved progress untouched"
+      - "on open with saved > 0: restore_auto=true -> seek once seekable; restore_auto=false -> emit resume prompt"
+    invariants:
+      - 内存中进度条目数始终 <= 64
+      - Cineveil 改进：每次更新已存在条目都立即提升到 MRU 队头（修正上游需连续两次更新才提升的怪异行为）
+      - 暂停、切曲或退出时绕过 3s 节流并立即落盘，避免进度丢失
+    side_effects:
+      - 单事务原子替换 SQLite playback_progress 表
+    failure_modes:
+      - 数据库读取失败时非致命降级为空进度表并记录日志
+      - 不可 seek 的直播流或短媒体（<=60s）永不写入进度
+    acceptance_tests:
+      - duration<=60s 永不保存
+      - position=3s 不删除已有记录；position=10s 删除已有记录
+      - position=45s (duration=120s) 保存；position=115s (剩余5s<10s) 删除
+      - 写入 70 个不同条目后仅保留最近 64 个（严格 LRU 淘汰）
+      - SQLite 持久化往返一致
+    porting_decision: preserve_with_lru_fix
+    license_provenance: GPL-3.0 (derived behavioral contract from Screenbox)
+
+  - id: PLAYBACK-STATE-001
+    source:
+      commit: 872c85e14556ba7b1cd354996e93438186253c4f
+      paths:
+        - Screenbox.Core/Playback/VlcMediaPlayer.cs
+        - docs/adr/0002-engine-agnostic-media-source-and-playback-boundary.md
+        - docs/adr/0003-ui-dispatcher-and-libvlc-threading-boundary.md
+      symbols:
+        - VlcMediaPlayer.Position
+        - VlcMediaPlayer.NaturalDuration
+        - VlcMediaPlayer.VlcPlayer_EndReached
+        - VlcMediaPlayer.VlcPlayer_EncounteredError
+      evidence: verified
+    intent: 维护引擎无关的播放状态机、防死锁回调隔离与防过期会话污染
+    preconditions:
+      - 引擎适配器运行在受控命令/事件循环中
+    inputs:
+      - Open(media, generation), Play, Pause, Stop, Seek(pos), SetRate(rate), SetVolume(vol), SetMute(bool)
+      - Native engine events (Opening, Playing, Paused, Buffering, DurationChanged, PositionChanged, EndReached, Error)
+    state_transitions:
+      - "Idle -> Opening -> Playing <-> Paused -> Ended/Idle"
+      - "Any -> Error -> Idle (emitting structured MediaFailed event)"
+      - "Seek while Ended to pos < duration -> reopen/replay then seek"
+    invariants:
+      - 所有来自旧 SessionGeneration 的异步引擎事件必须被丢弃，禁止污染当前播放会话
+      - NaturalDuration 抖动 <= 50ms 不触发重复事件
+      - Position 始终钳制在 [0, NaturalDuration]
+      - 禁止在原生引擎回调线程中同步调用重入控制 API（必须经通道投递到引擎工作线程）
+      - 暂停态手动 seek 必须主动发出 PositionChanged 供 UI 更新
+    side_effects:
+      - 播放视频时申请系统防休眠（DisplayKeepAwake），暂停/停止/退出时成对释放
+    failure_modes:
+      - 损坏文件或断网时发出可理解的结构化错误并允许恢复打开下一个文件
+      - 快速连续切换媒体时正确取消旧打开任务
+    acceptance_tests:
+      - mock 引擎测试覆盖状态流转、过期 generation 丢弃、50ms 时长防抖与暂停态 seek 通知
+      - 真实媒体引擎测试覆盖打开、暂停恢复、连续切曲、坏文件恢复与干净释放
+    porting_decision: rewrite_cleanly_with_generation_fence
+    license_provenance: GPL-3.0 (inspired by Screenbox ADR-0002/0003; generation fencing is original Cineveil design)
+
+  - id: QUEUE-NAV-001
+    source:
+      commit: 872c85e14556ba7b1cd354996e93438186253c4f
+      paths:
+        - Screenbox.Core/Services/PlaybackControlService.cs
+        - Screenbox.Core/Coordinators/PlayQueueCoordinator.cs
+        - Screenbox.Core.Tests/Services/PlaybackControlServiceTests.cs
+      symbols:
+        - PlaybackControlService.CanNext
+        - PlaybackControlService.CanPrevious
+        - PlaybackControlService.GetNextAsync
+        - PlaybackControlService.GetPreviousAsync
+        - PlaybackControlService.HandleMediaEnded
+        - PlayQueueCoordinator.PreviousAsync
+      evidence: verified
+    intent: 精确执行队列上下曲导航、循环模式与 5 秒重播规则
+    preconditions:
+      - 存在 QueueSession 与当前 RepeatMode (None | Track | List)
+    inputs:
+      - queue_len, current_index, repeat_mode, has_neighbor_query, is_playing, position_ms
+    state_transitions:
+      - "CanPrevious == (queue_len > 0 && current_index >= 0)"
+      - "CanNext == (queue_len > 0 && current_index >= 0) && (repeat_mode==List || (queue_len==1 && has_neighbor_query) || current_index < queue_len-1)"
+      - "Previous while Playing && position > 5s -> seek(0) without changing index"
+      - "Previous at index 0 with RepeatMode::List -> wrap to queue_len-1; with RepeatMode::None -> seek(0)"
+      - "HandleMediaEnded: Track -> replay current; List at end -> wrap to 0; None with next -> current_index+1; else stop"
+    invariants:
+      - 多项队列末尾忽略单文件邻居查询（与 PlaybackControlServiceTests 一致）
+      - 空队列或 current_index < 0 时 CanNext/CanPrevious 均为 false
+    side_effects:
+      - 导航结果驱动播放器切换条目并更新 SMTC CanGoNext/CanGoPrevious 状态
+    failure_modes:
+      - 邻居文件消失或队列为空时安全返回 None，不越界 panic
+    acceptance_tests:
+      - 完整复刻 PlaybackControlServiceTests 全部 7 组断言
+      - 属性测试验证任意队列长度/索引/RepeatMode 下索引永不越界
+    porting_decision: preserve_semantics
+    license_provenance: GPL-3.0 (behavioral contract verified from Screenbox)
+
+  - id: QUEUE-SHUFFLE-001
+    source:
+      commit: 872c85e14556ba7b1cd354996e93438186253c4f
+      paths:
+        - Screenbox.Core/Services/QueueService.cs
+        - Screenbox.Core/Models/ShuffleBackup.cs
+        - Screenbox.Core.Tests/Services/QueueServiceTests.cs
+      symbols:
+        - QueueService.Shuffle
+        - QueueService.RestoreFromShuffle
+        - QueueService.UpdateShuffleBackup
+        - QueueService.GetMediaBufferIndices
+      evidence: verified
+    intent: 可逆随机播放与洗牌期间队列实时编辑的备份同步
+    preconditions:
+      - QueueSession 中每个槽位拥有独立 SlotId（支持重复媒体条目）
+    inputs:
+      - items, preserve_index, seed (deterministic RNG for tests / OS RNG for runtime)
+      - 队列变更事件 (Remove, Replace, Add, Reset)
+    state_transitions:
+      - "Shuffle(preserve_index=Some(i)): 保存 ShuffleBackup(original_items), 移除 i, Fisher-Yates 洗牌其余元素, 将原 i 插回索引 0, current_index=0"
+      - "Shuffle期间 Remove(slot) -> 记录至 backup.removals"
+      - "Shuffle期间 Replace(old, new) -> 替换 backup.original_items 中对应槽位"
+      - "Shuffle期间 Add(new_slot) -> 若不在 removals 中则清空 ShuffleBackup"
+      - "RestoreFromShuffle -> 按 original_items 剔除 removals 恢复顺序，并重新定位 current_slot"
+    invariants:
+      - 洗牌是原始槽位集合的严格双射（无丢失、无重复）
+      - 固定种子洗牌结果完全可复现
+      - 滑动预取窗口 GetMediaBufferIndices 返回 [cur-2..cur+2] 及 List 循环边界回绕索引
+    side_effects:
+      - 更新活跃队列快照及当前索引
+    failure_modes:
+      - 当 ShuffleBackup 为 None 时关闭随机仅清除 ShuffleMode 标志而不报错
+    acceptance_tests:
+      - 复刻 QueueServiceTests 全部洗牌、恢复、Remove/Replace/Add/Reset 与缓冲索引测试
+      - 属性测试：随机操作序列下洗牌前后多集合恒等，恢复后移除项不复现
+    porting_decision: preserve_semantics_with_seeded_rng
+    license_provenance: GPL-3.0 (behavioral contract verified from Screenbox)
+
+  - id: QUEUE-ORIGIN-001
+    source:
+      commit: 872c85e14556ba7b1cd354996e93438186253c4f
+      paths:
+        - Screenbox.Core/Models/QueueOrigin.cs
+        - docs/RECENT_MEDIA_TRACKING.md
+      symbols:
+        - QueueOrigin.NormalizeLocation
+        - QueueOrigin.GetEntryId
+        - QueueOrigin.TrackItemsIndividually
+        - QueueOrigin.Matches
+      evidence: verified
+    intent: 规范化媒体来源标识并生成确定性最近播放去重键
+    preconditions: []
+    inputs:
+      - kind (SingleMedia=0, MediaCollection=1, Playlist=2, Album=3, Artist=4)
+      - source_id, title
+    state_transitions: []
+    invariants:
+      - NormalizeLocation 对非 file:// 绝对 URI 保留原始大小写；对本地文件路径及 file:// 路径转为小写不变式
+      - EntryId 格式固定为 "{kind_int}|{NormalizeLocation(non_empty_source_or_title)}"
+      - SingleMedia 与空 SourceId 的 MediaCollection 的 TrackItemsIndividually 为 true
+    side_effects: []
+    failure_modes:
+      - 空字符串输入返回空字符串而不 panic
+    acceptance_tests:
+      - 本地路径大小写折叠测试（C:\Videos\Movie.MP4 == c:\videos\movie.mp4）
+      - HTTP/HTTPS/RTSP URL 保留大小写测试（https://Example.com/Watch?v=AbC 不被篡改）
+      - 同来源多容器去重键一致性测试
+    porting_decision: preserve_semantics
+    license_provenance: GPL-3.0 (behavioral contract verified from Screenbox)
+
+  - id: CHAPTER-SANITIZE-001
+    source:
+      commit: 872c85e14556ba7b1cd354996e93438186253c4f
+      paths:
+        - Screenbox.Core/Helpers/ChapterHelper.cs
+        - Screenbox.Core.Tests/Helpers/ChapterHelperTests.cs
+      symbols:
+        - ChapterHelper.Sanitize
+      evidence: verified
+    intent: 清洗、排序、补全时长并消除重叠的媒体章节列表
+    preconditions: []
+    inputs:
+      - raw_chapters: list of { start_ms, duration_ms, title }
+      - natural_duration_ms
+    state_transitions: []
+    invariants:
+      - 过滤 start_ms < 0 或 (natural_duration_ms > 0 && start_ms >= natural_duration_ms) 的异常章节
+      - 输出按 start_ms 单调非递减排序
+      - 任意相邻章节满足 chapters[i].start_ms + chapters[i].duration_ms <= chapters[i+1].start_ms
+      - 当 natural_duration_ms > 0 时，末章节 start_ms + duration_ms <= natural_duration_ms
+      - 未知或非正时长自动由下一章节起点或总时长推导
+    side_effects: []
+    failure_modes:
+      - 畸形/空/重复起点章节输入均稳定产出合法列表，永不溢出或 panic
+    acceptance_tests:
+      - 100% 复刻 ChapterHelperTests 全部 12 项用例（含 #992 越界章节、负起点、乱序、重叠、相同起点、0 总时长）
+      - proptest 属性测试验证所有输出满足非负、有序、无重叠不变量
+    porting_decision: preserve_semantics
+    license_provenance: GPL-3.0 (behavioral contract verified from Screenbox)
+
+  - id: SUBTITLE-MATCH-001
+    source:
+      commit: 872c85e14556ba7b1cd354996e93438186253c4f
+      paths:
+        - Screenbox.Core/Services/SubtitleService.cs
+        - Screenbox.Core/Helpers/FilesHelpers.cs
+        - Screenbox.Core.Tests/Services/SubtitleServiceTests.cs
+      symbols:
+        - SubtitleService.MatchSubtitleFileNames
+        - SubtitleService.FindPreferredSubtitleIndex
+        - FilesHelpers.IsSupportedSubtitle
+      evidence: verified
+    intent: 自动发现同目录外挂字幕并按语言偏好自动选择字幕轨
+    preconditions: []
+    inputs:
+      - source_file_name, candidate_file_names
+      - subtitle_tracks, preferred_languages (逗号分隔)
+    state_transitions: []
+    invariants:
+      - 文件名去扩展名后按 14 个分隔符分词：空格 . _ - [ ] ( ) { } , ; " '
+      - 仅匹配支持的字幕扩展名（.srt, .vtt, .ass, .idx, .sub，Cineveil 额外支持 .ssa, .sup）
+      - 策略 A：严格词元骨架顺序匹配（大小写不敏感）；若无匹配且词元数 > 1，策略 B 取前 min(len-1, 3) 词元回退匹配
+      - 语言偏好匹配：空轨或空偏好返回 None；仅 1 条轨且偏好非空返回 Some(0)；多条轨按偏好顺序优先匹配精确语言标签再大小写不敏感匹配语言名
+    side_effects: []
+    failure_modes:
+      - 包含正则元字符的文件名（如 +, *, ?, (, ), [, ], $）必须字面转义，不得触发正则注入或报错
+    acceptance_tests:
+      - 复刻 SubtitleServiceTests 全部 5 项测试
+      - 增加 Unicode/中日韩文件名与正则特殊字符边界测试
+    porting_decision: preserve_semantics_with_extra_formats
+    license_provenance: GPL-3.0 (behavioral contract verified from Screenbox)
+
+  - id: M3U-EXPAND-001
+    source:
+      commit: 872c85e14556ba7b1cd354996e93438186253c4f
+      paths:
+        - Screenbox.Core/MediaSources/M3uPlaylistMediaSource.cs
+      symbols:
+        - M3uPlaylistMediaSource.ExpandAsync
+        - M3uPlaylistMediaSource.ParseExtInf
+      evidence: verified
+    intent: 解析本地/网络 M3U/M3U8 播放列表同时避免误拆 HLS 自适应流清单
+    preconditions: []
+    inputs:
+      - playlist_text, base_dir
+    state_transitions: []
+    invariants:
+      - 若内容包含 #EXT-X-TARGETDURATION 或 #EXT-X-STREAM-INF（大小写不敏感），返回空展开列表，由媒体引擎直接作为 HLS 流播放
+      - 正确解析 #EXTINF:<seconds>[ attrs],<title>，负时长忽略；每条媒体项消费后重置 extinf 状态
+      - 相对路径基于播放列表所在目录解析；绝对路径和 URL 原样保留；跳过 # 注释行与空行
+    side_effects: []
+    failure_modes:
+      - UTF-8 BOM、CRLF/LF 混用、非法路径行与畸形 EXTINF 不崩溃
+    acceptance_tests:
+      - HLS 清单直通测试、相对路径解析测试、EXTINF 标题/时长解析与错误行重置测试
+    porting_decision: preserve_semantics
+    license_provenance: GPL-3.0 (behavioral contract verified from Screenbox)
+
+  - id: PERSIST-SQLITE-001
+    source:
+      commit: 872c85e14556ba7b1cd354996e93438186253c4f
+      paths:
+        - Screenbox.Core/Services/DatabaseService.cs
+        - Screenbox.Core/Services/DatabaseService.Schema.cs
+        - Screenbox.Core/Services/DatabaseService.Playlists.cs
+        - Screenbox.Core/Services/DatabaseService.Recent.cs
+        - Screenbox.Core.Tests/Database/DatabaseServiceTests.cs
+        - docs/adr/0001-sqlite-persistence-and-cache-boundaries.md
+      symbols:
+        - DatabaseService.EnsureSchemaAsync
+        - DatabaseService.RecoverCorruptDatabaseAsync
+        - DatabaseService.TrySalvagePlaylists
+        - DatabaseService.QuarantineCorruptDatabase
+        - DatabaseService.UpsertRecentEntryAsync
+      evidence: verified
+    intent: 隔离可重建缓存与持久用户数据，支持无损迁移与真实损坏时的播放列表抢救
+    preconditions:
+      - 本地应用数据目录可读写
+    inputs:
+      - db_path, schema_version, playlist/recent/progress/library operations
+    state_transitions:
+      - "Normal open: WAL + foreign_keys=ON + busy_timeout=5000ms"
+      - "Cache table column drift -> DROP & CREATE that cache table only; playlists/playlist_items untouched"
+      - "Durable schema upgrade -> PRAGMA user_version 顺序非破坏迁移；更高版本库保持不动并告警"
+      - "SQLITE_CORRUPT(11) or SQLITE_NOTADB(26) ONLY -> read-only salvage playlists -> quarantine .corrupt (or .corrupt.<ts> if readonly) + clean wal/shm -> recreate DB -> restore salvaged playlists"
+    invariants:
+      - 瞬态锁错误（SQLITE_BUSY）或 I/O 错误绝不触发删库或隔离
+      - recent_entries 原子 upsert + 可选 replace_id 删除 + 上限 100 条裁剪
+      - playlist_items 保留重复路径与精确 sort_order，外键级联删除
+    side_effects:
+      - 写入 cineveil.db（独立于 screenbox.db）
+    failure_modes:
+      - 隔离移动失败时保留原文件，允许后续重试
+      - 部分页损坏的数据库仍能逐行抢救可读播放列表并容忍损坏时间戳
+    acceptance_tests:
+      - 建表/缓存重建/播放列表持久化/最近播放 100 条裁剪测试
+      - 缓存列漂移不丢播放列表测试
+      - 模拟 SQLITE_NOTADB、页级损坏、只读 .corrupt 备份回退与锁定不删库测试
+    porting_decision: preserve_semantics_new_db_name
+    license_provenance: GPL-3.0 (derived from Screenbox ADR-0001 & DatabaseServiceTests)
+
+  - id: MEDIA-HELPERS-001
+    source:
+      commit: 872c85e14556ba7b1cd354996e93438186253c4f
+      paths:
+        - Screenbox.Core/Helpers/FilesHelpers.cs
+        - Screenbox.Core/Helpers/GenreHelpers.cs
+        - Screenbox.Core/Helpers/MediaInfoExtensions.cs
+        - Screenbox.Core/Helpers/VlcArgumentHelper.cs
+        - Screenbox.Core/Helpers/TouchpadHelper.cs
+      symbols:
+        - FilesHelpers.GetMediaTypeForExtension
+        - GenreHelpers.SplitGenres
+        - GenreHelpers.MatchesGenre
+        - MediaInfoExtensions.MergeSelective
+        - VlcArgumentHelper.SanitizeArguments
+        - TouchpadHelper.IsTouchpadDelta
+      evidence: verified
+    intent: 媒体扩展名识别、流派切分、元数据选择性合并、参数清洗与触控板识别
+    preconditions: []
+    inputs:
+      - 文件扩展名、流派字符串、双 MediaInfo 对象、原始参数串、滚轮 delta + timestamp
+    state_transitions: []
+    invariants:
+      - 扩展名识别忽略前导点与大小写
+      - MergeSelective 永不覆盖 target 中已非空/非零字段
+      - TouchpadHelper 区分 120 整数倍鼠标滚轮与细粒度触控板流（300ms 窗口）
+    side_effects: []
+    failure_modes:
+      - 空值、空白、未闭合引号均安全返回
+    acceptance_tests:
+      - 复刻 GenreHelpersTests、VlcArgumentHelperTests、MediaInfoExtensionsTests、TouchpadHelperTests
+    porting_decision: preserve_semantics
+    license_provenance: GPL-3.0 (behavioral contract verified from Screenbox)
+
+  - id: CONTROLS-INTERACTION-001
+    source:
+      commit: 872c85e14556ba7b1cd354996e93438186253c4f
+      paths:
+        - Screenbox.Core/ViewModels/PlayerPageViewModel.cs
+        - Screenbox.Core/Contexts/Settings/PlayerSettingsContext.cs
+        - Screenbox.Core/Contexts/Settings/PlaybackSettingsContext.cs
+      symbols:
+        - PlayerPageViewModel.TryHideControls
+        - PlayerPageViewModel.HandlePlayPauseKeyDown
+        - PlayerPageViewModel.HandlePlayPauseKeyUp
+        - PlayerPageViewModel.HandleSeekKey
+        - PlayerPageViewModel.HandlePlaybackRateToggleKey
+        - PlayerPageViewModel.HandleFrameSteppingKey
+      evidence: verified
+    intent: 影院级控件自动隐藏、长按 2x 加速、逐帧步进与全键盘无障碍交互
+    preconditions:
+      - 处于视频播放视图
+    inputs:
+      - 指针移动、点击、键盘按键与修饰键、播放状态、弹窗/面板开合状态
+    state_transitions:
+      - "Playing + 3s 无操作 + 无弹窗/无拖拽/无滑块焦点 -> ControlsHidden=true 且隐藏光标"
+      - "Paused / 指针移动 / 键盘焦点唤醒 -> ControlsHidden=false 且显示光标"
+      - "按住 Space >= 500ms（播放中）-> 临时倍速 2.0x（若原速>=2x 则 4.0x）；松手恢复原速"
+      - "Shift+./, 调节倍速 ±0.25x [0.25, 4.0]；暂停态 ./, 逐帧步进；0-9/Home/End 百分比跳转"
+    invariants:
+      - 播放时中央三键与工具栏彻底隐退，不遮挡视频主体
+      - 减少动态效果（prefers-reduced-motion / 应用设置）生效，动画可中断、可逆、无跳变
+      - Windows 窗口控制（最小化/最大化/关闭/Snap）与键盘焦点完整可用
+    side_effects:
+      - 更新光标可见性、OSD 反馈与窗口全屏/置顶小窗状态
+    failure_modes:
+      - 光标显隐触发的合成 PointerMoved 由 400ms 保护期抑制，避免闪烁重现
+    acceptance_tests:
+      - 控件自动隐藏状态机单元测试（所有阻断条件：暂停、拖拽、面板打开、纯音频）
+      - 真实播放窗口端到端交互与截图验收
+    porting_decision: preserve_ergonomics_new_cineveil_ui
+    license_provenance: GPL-3.0 (ergonomics inspired by Screenbox; Cineveil visual identity is original)
