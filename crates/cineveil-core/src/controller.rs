@@ -990,7 +990,7 @@ impl<B: PlaybackBackend> PlayerController<B> {
         }
     }
 
-    fn flush_current_progress(&mut self, now_ms: u64) {
+    pub fn flush_current_progress(&mut self, now_ms: u64) {
         if let Some(current) = self.queue.current_item() {
             let policy = self.progress_policy();
             self.progress.record_sample(

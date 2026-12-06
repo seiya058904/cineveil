@@ -280,6 +280,7 @@
   function closeModal() {
     UI.closeAnySelect(false);
     state.modalKind = null;
+    el("app").setAttribute("data-modal-open", "false");
     el("modalBackdrop").classList.add("is-closed");
     el("modalCard").classList.remove("wide");
     el("modalCard").textContent = "";
@@ -294,6 +295,7 @@
     UI.closeAnySelect(false);
     UI.TooltipManager.hide();
     state.modalKind = kind;
+    el("app").setAttribute("data-modal-open", "true");
     const card = el("modalCard");
     card.classList.toggle("wide", Boolean(opts && opts.wide));
     card.textContent = "";
@@ -384,10 +386,22 @@
     el("audioStageBackdrop").classList.toggle("hidden", !showAudioBackdrop);
     if (showAudioBackdrop) {
       el("audioStageTitle").textContent = s.current_title || "Cineveil Audio";
-      const meta = shortLocationMeta(s.current_location || "");
-      el("audioStageSub").textContent = meta;
-      const extMatch = String(s.current_location || "").match(/\.([a-z0-9]{2,5})$/i);
+      const loc = String(s.current_location || "");
+      const extMatch = loc.match(/\.([a-z0-9]{2,5})$/i);
       el("audioStagePill").textContent = extMatch ? extMatch[1].toUpperCase() : "AUDIO";
+      const subParts = [];
+      if (/^[a-zA-Z]+:\/\//.test(loc)) {
+        try {
+          subParts.push(new URL(loc).host || "Audio stream");
+        } catch {
+          subParts.push("Audio stream");
+        }
+      } else {
+        const cleanParts = loc.replace(/^\\\\\?\\/, "").split(/[\\/]/).filter(Boolean);
+        if (cleanParts.length >= 2) subParts.push(cleanParts[cleanParts.length - 2]);
+      }
+      if ((s.duration_ms || 0) > 0) subParts.push(fmtTime(s.duration_ms));
+      el("audioStageSub").textContent = subParts.join(" · ") || "Audio playback";
     }
 
     el("mediaTitle").textContent = s.current_title || "Cineveil";
@@ -830,6 +844,7 @@
     const bar = el("miniReturnBar");
     const active = state.mode === "home" && s && s.state !== "idle" && Boolean(s.current_title);
     bar.classList.toggle("hidden", !active);
+    el("app").setAttribute("data-mini-bar", active ? "true" : "false");
     if (!active) return;
 
     const playing = s.state === "playing";

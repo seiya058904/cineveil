@@ -1125,6 +1125,8 @@ fn main() {
                                 sync_overlay_to_client(main_hwnd, overlay_hwnd);
                                 set_window_visible_no_activate(overlay_hwnd, true);
                             }
+                            controller.flush_current_progress(now);
+                            push_home_data(&webview, &controller);
                         }
                     }
                     UiCommand::SetHudBlocked { blocked } => {
