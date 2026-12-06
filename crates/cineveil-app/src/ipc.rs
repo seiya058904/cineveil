@@ -54,6 +54,8 @@ pub enum UiCommand {
     JumpToChapter {
         index: usize,
     },
+    NextChapter,
+    PreviousChapter,
     FrameStep {
         forward: bool,
     },
@@ -91,6 +93,12 @@ pub enum UiCommand {
     SetSubtitleTrack {
         track_id: Option<i64>,
     },
+    CycleSubtitleTrack {
+        forward: bool,
+    },
+    CycleAudioTrack {
+        forward: bool,
+    },
     AdjustSubtitleDelay {
         delta_ms: i64,
     },
@@ -102,6 +110,10 @@ pub enum UiCommand {
     SetAspectRatio {
         aspect: String,
     },
+    ResizeWindowPreset {
+        preset: String,
+    },
+    HideControls,
     ToggleFullscreen,
     SetFullscreen {
         fullscreen: bool,

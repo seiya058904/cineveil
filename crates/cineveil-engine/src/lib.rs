@@ -649,8 +649,15 @@ impl MpvEngine {
     }
 
     pub fn set_aspect_override(&self, aspect: &str) -> Result<(), EngineError> {
-        self.ctx
-            .set_property_string("video-aspect-override", aspect)?;
+        if aspect == "fill" {
+            self.ctx
+                .set_property_string("video-aspect-override", "-1")?;
+            self.ctx.set_property_f64("panscan", 1.0)?;
+        } else {
+            self.ctx.set_property_f64("panscan", 0.0)?;
+            let val = if aspect == "auto" { "-1" } else { aspect };
+            self.ctx.set_property_string("video-aspect-override", val)?;
+        }
         Ok(())
     }
 

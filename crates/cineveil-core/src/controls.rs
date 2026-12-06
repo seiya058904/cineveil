@@ -149,6 +149,16 @@ impl ControlsState {
         false
     }
 
+    /// Immediately hide controls when eligible (e.g., Escape key in windowed playback).
+    pub fn force_hide(&mut self, now_ms: u64) -> bool {
+        if self.controls_hidden || !self.can_auto_hide() {
+            return false;
+        }
+        self.controls_hidden = true;
+        self.pointer_override_until_ms = now_ms.saturating_add(Self::POINTER_OVERRIDE_GUARD_MS);
+        true
+    }
+
     /// Begin press-and-hold gesture on Space while playing.
     pub fn on_play_pause_key_down(&mut self, now_ms: u64, current_rate: f64) {
         if !self.is_playing || self.hold_started_ms.is_some() {

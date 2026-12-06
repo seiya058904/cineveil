@@ -13,7 +13,10 @@ use tracing::warn;
 use crate::chapters::{Chapter, chapter_index_at, sanitize_chapters};
 use crate::controls::{ControlsState, HoldKeyOutcome};
 use crate::library::discover_sibling_subtitles;
-use crate::media::{MediaKind, is_non_file_uri, is_supported_playlist, media_kind_for_path};
+use crate::media::{
+    MediaKind, cycle_audio_track_id, cycle_subtitle_track_id, is_non_file_uri,
+    is_supported_playlist, media_kind_for_path,
+};
 use crate::persistence::{CineveilDb, MAX_RECENT_ENTRIES, MediaRecord, RecentEntry, now_unix_ms};
 use crate::playlist::parse_m3u_content;
 use crate::progress::{ProgressPolicy, ProgressTracker};
@@ -112,6 +115,7 @@ pub enum BackendEvent {
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum AppNotification {
     ResumeAvailable { location: String, position_ms: i64 },
+    ScreenshotSaved { path: String },
     Info { message: String },
     Error { message: String },
 }
@@ -144,6 +148,7 @@ pub struct PlayerSnapshot {
     pub chapters: Vec<Chapter>,
     pub current_chapter_index: Option<usize>,
     pub controls_hidden: bool,
+    pub is_audio_only: bool,
     pub seeking: bool,
     pub seek_seq: u64,
     pub last_error: Option<String>,
@@ -306,6 +311,7 @@ impl<B: PlaybackBackend> PlayerController<B> {
             chapters: self.chapters.clone(),
             current_chapter_index: chapter_index_at(&self.chapters, self.position_ms),
             controls_hidden: self.controls.controls_hidden,
+            is_audio_only: self.controls.is_audio_only,
             seeking: self.seek_in_flight,
             seek_seq: self.seek_seq,
             last_error: self.last_error.clone(),
@@ -659,6 +665,84 @@ impl<B: PlaybackBackend> PlayerController<B> {
         };
         let pos = self.seek_absolute_ms(ch.start_ms)?;
         Ok(Some(pos))
+    }
+
+    /// Jump to the next chapter if available, returning `(chapter_index, display_title)`.
+    pub fn next_chapter(&mut self, now_ms: u64) -> Result<Option<(usize, String)>, String> {
+        if self.chapters.is_empty() {
+            return Ok(None);
+        }
+        let next_idx = match chapter_index_at(&self.chapters, self.position_ms) {
+            Some(cur) if cur + 1 < self.chapters.len() => cur + 1,
+            None => 0,
+            _ => return Ok(None),
+        };
+        let ch = self.chapters[next_idx].clone();
+        self.seek_absolute_ms_at(ch.start_ms, now_ms)?;
+        let label = if ch.title.trim().is_empty() {
+            format!("Chapter {}", next_idx + 1)
+        } else {
+            ch.title
+        };
+        Ok(Some((next_idx, label)))
+    }
+
+    /// Jump to the previous chapter (or restart current chapter when >3s past its start).
+    pub fn previous_chapter(&mut self, now_ms: u64) -> Result<Option<(usize, String)>, String> {
+        if self.chapters.is_empty() {
+            return Ok(None);
+        }
+        let cur = chapter_index_at(&self.chapters, self.position_ms).unwrap_or(0);
+        let cur_start = self.chapters[cur].start_ms;
+        let target_idx = if self.position_ms.saturating_sub(cur_start) > 3_000 || cur == 0 {
+            cur
+        } else {
+            cur - 1
+        };
+        let ch = self.chapters[target_idx].clone();
+        self.seek_absolute_ms_at(ch.start_ms, now_ms)?;
+        let label = if ch.title.trim().is_empty() {
+            format!("Chapter {}", target_idx + 1)
+        } else {
+            ch.title
+        };
+        Ok(Some((target_idx, label)))
+    }
+
+    /// Cycle subtitle tracks (`Off -> Track 1 -> ... -> Off`), returning `Some(label)` or `None` for Off.
+    pub fn cycle_subtitle_track(
+        &mut self,
+        forward: bool,
+    ) -> Result<Option<Option<String>>, String> {
+        let Some((next_id, label)) = cycle_subtitle_track_id(&self.tracks, forward) else {
+            return Ok(None);
+        };
+        self.select_subtitle_track(next_id)?;
+        for track in &mut self.tracks {
+            if track.kind == TrackKind::Subtitle {
+                track.selected = Some(track.id) == next_id;
+            }
+        }
+        Ok(Some(label))
+    }
+
+    /// Cycle audio tracks across available audio streams, returning the newly selected label.
+    pub fn cycle_audio_track(&mut self, forward: bool) -> Result<Option<String>, String> {
+        let Some((next_id, label)) = cycle_audio_track_id(&self.tracks, forward) else {
+            return Ok(None);
+        };
+        self.select_audio_track(Some(next_id))?;
+        for track in &mut self.tracks {
+            if track.kind == TrackKind::Audio {
+                track.selected = track.id == next_id;
+            }
+        }
+        Ok(Some(label))
+    }
+
+    /// Immediately hide controls in windowed playback when no blockers are active.
+    pub fn hide_controls_now(&mut self, now_ms: u64) -> bool {
+        self.controls.force_hide(now_ms)
     }
 
     pub fn add_external_subtitle(&mut self, path: &Path) -> Result<(), String> {
@@ -1428,5 +1512,105 @@ mod tests {
         );
         assert!(!ctrl.snapshot().seeking);
         assert_eq!(ctrl.snapshot().position_ms, 239_840);
+    }
+
+    #[test]
+    fn chapter_stepping_track_cycling_and_audio_only_snapshot_work() {
+        let mut ctrl = PlayerController::new(MockBackend::default(), None, AppSettings::default());
+        ctrl.open_locations(vec!["C:\\Music\\track.flac".to_owned()], 0, None, 100)
+            .unwrap();
+        assert!(ctrl.snapshot().is_audio_only);
+        // Audio-only controls never auto-hide even if force_hide is requested
+        assert!(!ctrl.hide_controls_now(200));
+
+        ctrl.open_locations(vec!["C:\\Video\\movie.mkv".to_owned()], 0, None, 300)
+            .unwrap();
+        assert!(!ctrl.snapshot().is_audio_only);
+        let gen2 = ctrl.active_generation;
+        ctrl.on_backend_event(
+            BackendEvent::DurationChanged {
+                generation: gen2,
+                duration_ms: 300_000,
+            },
+            310,
+        );
+        ctrl.on_backend_event(
+            BackendEvent::ChaptersChanged {
+                generation: gen2,
+                chapters: vec![
+                    RawChapter {
+                        start_ms: 0,
+                        duration_ms: 100_000,
+                        title: "Intro".to_owned(),
+                    },
+                    RawChapter {
+                        start_ms: 100_000,
+                        duration_ms: 100_000,
+                        title: "Act II".to_owned(),
+                    },
+                    RawChapter {
+                        start_ms: 200_000,
+                        duration_ms: 100_000,
+                        title: "Finale".to_owned(),
+                    },
+                ],
+            },
+            320,
+        );
+        let (idx, title) = ctrl.next_chapter(330).unwrap().unwrap();
+        assert_eq!((idx, title.as_str()), (1, "Act II"));
+        assert_eq!(ctrl.snapshot().position_ms, 100_000);
+
+        // Moving 5s into Act II -> previous_chapter restarts Act II; at start -> steps back to Intro
+        ctrl.seek_absolute_ms_at(105_000, 340).unwrap();
+        let (idx, _) = ctrl.previous_chapter(350).unwrap().unwrap();
+        assert_eq!(idx, 1);
+        assert_eq!(ctrl.snapshot().position_ms, 100_000);
+        let (idx, title) = ctrl.previous_chapter(360).unwrap().unwrap();
+        assert_eq!((idx, title.as_str()), (0, "Intro"));
+
+        // Subtitle & Audio cycling updates tracks state cleanly
+        ctrl.on_backend_event(
+            BackendEvent::TracksChanged {
+                generation: gen2,
+                tracks: vec![
+                    MediaTrack {
+                        id: 1,
+                        kind: TrackKind::Audio,
+                        title: "Original".to_owned(),
+                        language: "jpn".to_owned(),
+                        codec: "flac".to_owned(),
+                        selected: true,
+                        external: false,
+                        default_track: true,
+                    },
+                    MediaTrack {
+                        id: 2,
+                        kind: TrackKind::Audio,
+                        title: "Commentary".to_owned(),
+                        language: "eng".to_owned(),
+                        codec: "aac".to_owned(),
+                        selected: false,
+                        external: false,
+                        default_track: false,
+                    },
+                    MediaTrack {
+                        id: 5,
+                        kind: TrackKind::Subtitle,
+                        title: "English".to_owned(),
+                        language: "eng".to_owned(),
+                        codec: "ass".to_owned(),
+                        selected: false,
+                        external: false,
+                        default_track: false,
+                    },
+                ],
+            },
+            370,
+        );
+        assert!(ctrl.cycle_subtitle_track(true).unwrap().unwrap().is_some());
+        assert!(ctrl.cycle_subtitle_track(true).unwrap().unwrap().is_none());
+        let aud = ctrl.cycle_audio_track(true).unwrap().unwrap();
+        assert!(aud.contains("Commentary"));
     }
 }

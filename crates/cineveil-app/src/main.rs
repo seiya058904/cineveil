@@ -21,7 +21,10 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use cineveil_core::PlaybackState;
 use cineveil_core::controller::{AppNotification, BackendEvent, PlayerController};
 use cineveil_core::library::{discover_neighboring_media, scan_folders};
-use cineveil_core::media::{MediaKind, is_supported_subtitle, media_kind_for_path};
+use cineveil_core::media::{
+    MediaKind, WindowResizePreset, compute_resized_window_logical, is_supported_subtitle,
+    media_kind_for_path,
+};
 use cineveil_core::persistence::{
     CineveilDb, MAX_RECENT_ENTRIES, MediaRecord, PlaylistRecord, RecentEntry, now_unix_ms,
 };
@@ -1365,6 +1368,18 @@ fn main() {
                             push_state(&webview, &mut controller, false, false);
                         }
                     }
+                    UiCommand::NextChapter => {
+                        if let Ok(Some((_, title))) = controller.next_chapter(now) {
+                            send_to_ui(&webview, &RustToUi::Osd { text: title });
+                            push_state(&webview, &mut controller, false, false);
+                        }
+                    }
+                    UiCommand::PreviousChapter => {
+                        if let Ok(Some((_, title))) = controller.previous_chapter(now) {
+                            send_to_ui(&webview, &RustToUi::Osd { text: title });
+                            push_state(&webview, &mut controller, false, false);
+                        }
+                    }
                     UiCommand::FrameStep { forward } => {
                         let _ = if forward {
                             controller.backend().frame_step_forward()
@@ -1459,6 +1474,48 @@ fn main() {
                         let _ = controller.select_subtitle_track(track_id);
                         push_state(&webview, &mut controller, false, false);
                     }
+                    UiCommand::CycleSubtitleTrack { forward } => {
+                        match controller.cycle_subtitle_track(forward) {
+                            Ok(Some(Some(label))) => {
+                                send_to_ui(
+                                    &webview,
+                                    &RustToUi::Osd {
+                                        text: format!("Subtitles: {label}"),
+                                    },
+                                );
+                                push_state(&webview, &mut controller, false, false);
+                            }
+                            Ok(Some(None)) => {
+                                send_to_ui(
+                                    &webview,
+                                    &RustToUi::Osd {
+                                        text: "Subtitles off".to_owned(),
+                                    },
+                                );
+                                push_state(&webview, &mut controller, false, false);
+                            }
+                            Ok(None) => {
+                                send_to_ui(
+                                    &webview,
+                                    &RustToUi::Osd {
+                                        text: "No subtitle tracks".to_owned(),
+                                    },
+                                );
+                            }
+                            Err(_) => {}
+                        }
+                    }
+                    UiCommand::CycleAudioTrack { forward } => {
+                        if let Ok(Some(label)) = controller.cycle_audio_track(forward) {
+                            send_to_ui(
+                                &webview,
+                                &RustToUi::Osd {
+                                    text: format!("Audio: {label}"),
+                                },
+                            );
+                            push_state(&webview, &mut controller, false, false);
+                        }
+                    }
                     UiCommand::AdjustSubtitleDelay { delta_ms } => {
                         if let Ok(ms) = controller.adjust_subtitle_delay_ms(delta_ms) {
                             send_to_ui(
@@ -1504,8 +1561,76 @@ fn main() {
                         }
                     }
                     UiCommand::SetAspectRatio { aspect } => {
-                        let _ = controller.set_aspect_ratio(&aspect);
-                        push_state(&webview, &mut controller, false, false);
+                        if controller.set_aspect_ratio(&aspect).is_ok() {
+                            let label = match aspect.as_str() {
+                                "auto" => "Auto",
+                                "fill" => "Fill",
+                                other => other,
+                            };
+                            send_to_ui(
+                                &webview,
+                                &RustToUi::Osd {
+                                    text: format!("Aspect ratio: {label}"),
+                                },
+                            );
+                            push_state(&webview, &mut controller, false, false);
+                        }
+                    }
+                    UiCommand::ResizeWindowPreset { preset } => {
+                        if main_window.fullscreen().is_none() && !is_pip {
+                            let sf = main_window.scale_factor();
+                            let cur = main_window.inner_size().to_logical::<f64>(sf);
+                            let (work_w, work_h) = main_window
+                                .current_monitor()
+                                .map(|m| {
+                                    let sz = m.size().to_logical::<f64>(sf);
+                                    (sz.width, (sz.height - 48.0).max(400.0))
+                                })
+                                .unwrap_or((1920.0, 1032.0));
+                            let (vw, vh) = (
+                                last_telemetry.width.max(0) as u32,
+                                last_telemetry.height.max(0) as u32,
+                            );
+                            let (parsed, label) = match preset.as_str() {
+                                "50%" => (Some(WindowResizePreset::VideoScale(0.5)), "Window 50%"),
+                                "100%" => (Some(WindowResizePreset::VideoScale(1.0)), "Window 100%"),
+                                "150%" => (Some(WindowResizePreset::VideoScale(1.5)), "Window 150%"),
+                                "fit" => (Some(WindowResizePreset::FitWorkArea), "Window Fit"),
+                                "step_up" => (Some(WindowResizePreset::StepCurrent(0.1)), "Window +10%"),
+                                "step_down" => (Some(WindowResizePreset::StepCurrent(-0.1)), "Window -10%"),
+                                _ => (None, ""),
+                            };
+                            if let Some(p) = parsed
+                                && let Some((tw, th)) = compute_resized_window_logical(
+                                    vw, vh, cur.width, cur.height, work_w, work_h, p,
+                                )
+                            {
+                                main_window.set_inner_size(LogicalSize::new(tw, th));
+                                sync_overlay_to_client(main_hwnd, overlay_hwnd);
+                                send_to_ui(
+                                    &webview,
+                                    &RustToUi::Osd {
+                                        text: format!("{label} ({}×{})", tw as i32, th as i32),
+                                    },
+                                );
+                            }
+                        }
+                    }
+                    UiCommand::HideControls => {
+                        if view_mode_player && controller.hide_controls_now(now) {
+                            push_state(&webview, &mut controller, false, false);
+                            if !overlay_hidden_for_playback
+                                && controller.snapshot().state == PlaybackState::Playing
+                            {
+                                if controller.settings().reduced_motion {
+                                    pending_overlay_hide_at_ms = None;
+                                    overlay_hidden_for_playback = true;
+                                    set_window_visible_no_activate(overlay_hwnd, false);
+                                } else {
+                                    pending_overlay_hide_at_ms = Some(now.saturating_add(230));
+                                }
+                            }
+                        }
                     }
                     UiCommand::ToggleFullscreen => {
                         let fs = main_window.fullscreen().is_none();
@@ -1574,8 +1699,8 @@ fn main() {
                                 send_to_ui(
                                     &webview,
                                     &RustToUi::Notification {
-                                        notification: AppNotification::Info {
-                                            message: format!("Screenshot saved: {}", out.display()),
+                                        notification: AppNotification::ScreenshotSaved {
+                                            path: out.to_string_lossy().into_owned(),
                                         },
                                     },
                                 );

@@ -23,15 +23,16 @@ Per `TASK.md` Stage 0 licensing requirements:
 
 ---
 
-## Candidate Media Engine & Runtime Licenses (Evaluated in Stage 1)
+## Stage 10 Full Dependency & Binary License Audit (`v0.2.0`)
 
-| Component | License | Compatibility with GPL-3.0 | Distribution Obligations |
-| :--- | :--- | :--- | :--- |
-| **libmpv (`mpv` + FFmpeg + libass + libplacebo)** | GPL-2.0-or-later (or LGPL-2.1-or-later depending on build flags; standard Windows `libmpv-2.dll` GPLv3/GPLv2+ builds) | **Compatible** (GPLv2+ / LGPLv2.1+ / GPLv3 all combine cleanly under GPL-3.0) | Bundle exact DLL version notice, license text, and upstream source link/corresponding source info for the exact prebuilt `libmpv-2.dll` release tag. |
-| **LibVLC** (`libvlc.dll`, `libvlccore.dll`, plugins) | LGPL-2.1-or-later (some optional plugins GPL-2+) | **Compatible** | Bundle LGPL-2.1 text, copyright notice, and upstream source link; large plugin directory (~90-130 MB). |
-| **GStreamer** | LGPL-2.1 (gst-plugins-ugly/libav GPL/patent considerations) | **Compatible with caveats** | Very heavy Windows runtime packaging (~150+ MB) and complex plugin registry. |
-| **SQLite (`rusqlite` bundled)** | Public Domain (SQLite) + MIT (`rusqlite`) | **Compatible** | Include `rusqlite` MIT copyright notice in `THIRD_PARTY_NOTICES.md`. |
-| **Microsoft Edge WebView2** (if Tauri 2 selected) | OS-provided system component (Windows 11 Evergreen Runtime) | **Compatible** (System Library exception under GPL-3.0 §1) | Do not redistribute WebView2 runtime binaries unless using official Evergreen bootstrapper; rely on Windows 11 built-in WebView2 Runtime. |
-| **Windows Rust bindings (`windows` / `windows-sys`)** | MIT / Apache-2.0 | **Compatible** | Include MIT/Apache notices in `THIRD_PARTY_NOTICES.md`. |
+Verified via `cargo metadata --format-version 1` against `Cargo.lock` (306 resolved packages):
 
-> **Audit Rule**: Every crate, npm package (if any), and native DLL added in Stages 1–6 must be appended to this ledger and verified for GPL-3.0 compatibility before Stage 6 release packaging.
+| Component / Group | License(s) | Count / Pinned Provenance | GPL-3.0 Compatibility | Distribution Obligations |
+| :--- | :--- | :--- | :--- | :--- |
+| **Cineveil Workspace Crates** (`cineveil-core`, `cineveil-engine`, `cineveil-platform`, `cineveil-app`) | `GPL-3.0-or-later` | 4 crates (`v0.2.0`) | Native project license | Ship `LICENSE` (full GPL-3.0 text) + public Git repository source tag matching every Release. |
+| **Resolved Rust Crate Graph** (`tao`, `wry`, `rusqlite`, `libloading`, `windows-sys`, `serde`, `tracing`, `proptest` dev-only, etc.) | Permissive (`MIT`, `Apache-2.0`, `BSD-3-Clause`, `ISC`, `Zlib`, `Unicode-3.0`, `CC0-1.0`, `Unlicense`, `MPL-2.0`, `LLVM-exception`, `LGPL-2.1-or-later`) | 302 third-party crates | **100% Compatible** (zero GPL-2.0-only, zero AGPL, zero proprietary crates) | Preserve attributions & notices in `THIRD_PARTY_NOTICES.md`. |
+| **Bundled `libmpv-2.dll`** (`shinchiro/mpv-winbuild-cmake`, `mpv-dev-x86_64-v3`) | `GPL-3.0-or-later` (`mpv` + FFmpeg + `libplacebo` + `libass` + `dav1d`) | `20261204-git-97f1d50712` (API 2.7), `123,031,552` bytes, SHA-256 `c9df787df3da482524d5156819b5dbd348fc7daa9b93f2d35f5dad234b1eb1ea` | **Compatible** | Bundle `LICENSE` + `THIRD_PARTY_NOTICES.md` documenting exact build version, SHA-256, and corresponding upstream source links (`mpv-player/mpv`, `shinchiro/mpv-winbuild-cmake`, `FFmpeg/FFmpeg`) in both portable ZIP and GitHub Release notes. |
+| **Microsoft Edge WebView2 Runtime** | OS-provided System Library (Windows 11 Evergreen Runtime) | Loaded dynamically via `wry` (`webview2-com`) | **Compatible** (GPL-3.0 §1 System Library exception) | Not redistributed inside portable ZIP; explicitly listed as a real runtime prerequisite in `README.md` and `USER_GUIDE.md`. |
+| **Fonts, Icons & Screenshots** | System Windows fonts (`Segoe UI Variable`, `Cascadia Mono`) + 100% original Cineveil SVG icons + synthetic FFmpeg-generated media screenshots | Original (`GPL-3.0-or-later`) | **Compatible** | Zero external font downloads, zero third-party icon packs, zero copyrighted movie frames or Dev Kit reference images (`cinematic-reference.png`) shipped in repo or releases. |
+
+> **Audit Rule**: Every crate, native DLL, and visual asset shipped in `v0.2.0` has been verified for GPL-3.0 compatibility and clean corresponding-source availability.

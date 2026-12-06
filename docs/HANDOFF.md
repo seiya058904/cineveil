@@ -1,18 +1,20 @@
 # Cineveil Session Handoff
 
-## Current Execution Status: Stage 9 Complete -> Starting Stage 10 (Second-Pass Screenbox Parity Audit)
+## Current Execution Status: Stage 10 Complete -> Starting Stage 11 (Full Visual Review, Interleaved A/B Perf & Hardening)
 
 - **Branch**: `main` (local commits only; GitHub publish deferred strictly until Stage 13 after all local gates pass)
 - **Last Verified Baseline Commit**: `248fcf7` (`v0.1.0`, preserved untouched in scratch for Stage 11 A/B comparison)
 - **Completed Refinement Commits**:
   - `82ef77f` — Stage 7 (`docs: audit product quality and establish refinement baseline`)
-  - `d17c125`, `b1348c2`, `839cc27` — Stage 8 (Core/UI token & accessible component refactor, 33 screenshots)
-  - Stage 9 (`feat(ui): polish interruptible motion and playback interactions` — committing now; 53/53 tests, live 4K transitions & `420×260` OSD fix verified)
+  - `d17c125`, `b1348c2`, `839cc27` — Stage 8 (Core/UI token & accessible component refactor, 33 live screenshots)
+  - `94a7e7d` — Stage 9 (`feat(ui): polish interruptible motion and playback interactions`, 53/53 tests)
+  - Stage 10 (`fix: close high-value upstream behavior gaps` — committing now; `UPSTREAM_PARITY.md`, full GPL-3.0 audit, 57/57 tests)
 
-## Next Concrete Action (Stage 10)
-1. Deep second-pass audit of frozen `Screenbox@872c85e1` source code, unit tests, and ADRs against Cineveil across queue, loop/shuffle, history/resume, subtitle/audio tracks & styling, keyboard shortcuts, touchpad gestures, window size hotkeys, chapters, screenshot, library, search, playlists, network media / clipboard paste, audio-only playback stage, system media controls, error recovery, lifecycle, DB migration & salvage.
-2. Author `docs/refinement/UPSTREAM_PARITY.md` with exact upstream paths/symbols, diffs, user value, test evidence, and explicit dispositions (`Preserve` / `Close Gap` / `Improve` / `Defer` / `Drop`).
-3. Close high-value low-risk behavior gaps with unit/oracle/proptest coverage, and audit GPL-3.0 + all dependency & `libmpv-2.dll` source provenance obligations.
+## Next Concrete Action (Stage 11)
+1. Conduct >=2 user-perspective visual review -> fix -> re-verify rounds across all pages/controls, Audio-Only stage (`.flac`/`.mp3`), dark & bright video, `Full`/`Reduced`/`Solid` glass, `reduced-motion`, `420×260` & `500×290` PiP, and error/empty/search-empty states.
+2. Run adversarial edge-case matrix (corrupt media, missing/denied file, CJK/Emoji filename, 474-char `\\?\` long path, corrupt subtitles, SQLite corruption salvage, rapid media switch, HKCU file association register -> verify -> unregister reversibility, portable dir isolation).
+3. Run interleaved multi-round A/B benchmark (`v0.1.0` preserved binary vs `v0.2.0` candidate on identical host/media/settings) including real `SeekCompleted` latency, startup/first frame, CPU, process-tree WS, dropped frames, hidden HUD, and binary size; update `docs/PERFORMANCE_REPORT.md`.
+4. Complete FFI/`unsafe`, IPC, XSS, path-traversal, DLL loading, cache bounds, and dependency security audit.
 
 ## Verification Commands
 - `cargo fmt --all -- --check`

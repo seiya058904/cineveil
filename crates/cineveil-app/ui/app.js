@@ -9,12 +9,21 @@
   const SPEEDS = [0.25, 0.5, 0.75, 1.0, 1.25, 1.5, 2.0, 3.0, 4.0];
   const ASPECTS = [
     ["auto", "Auto"],
+    ["fill", "Fill"],
     ["16:9", "16:9"],
     ["16:10", "16:10"],
     ["4:3", "4:3"],
     ["2.35:1", "2.35:1"],
     ["2.39:1", "2.39:1"],
     ["1:1", "1:1"],
+  ];
+  const WINDOW_PRESETS = [
+    ["50%", "50%"],
+    ["100%", "100%"],
+    ["150%", "150%"],
+    ["fit", "Fit"],
+    ["step_down", "−10%"],
+    ["step_up", "+10%"],
   ];
 
   const DEFAULT_SETTINGS = {
@@ -370,6 +379,17 @@
       el("playerErrorMsg").textContent = s.last_error;
     }
 
+    // Serene audio-only cinema stage when playing music/audio files
+    const showAudioBackdrop = Boolean(s.is_audio_only) && !hasError && !isIdle;
+    el("audioStageBackdrop").classList.toggle("hidden", !showAudioBackdrop);
+    if (showAudioBackdrop) {
+      el("audioStageTitle").textContent = s.current_title || "Cineveil Audio";
+      const meta = shortLocationMeta(s.current_location || "");
+      el("audioStageSub").textContent = meta;
+      const extMatch = String(s.current_location || "").match(/\.([a-z0-9]{2,5})$/i);
+      el("audioStagePill").textContent = extMatch ? extMatch[1].toUpperCase() : "AUDIO";
+    }
+
     el("mediaTitle").textContent = s.current_title || "Cineveil";
     const curChap =
       s.current_chapter_index !== null &&
@@ -438,7 +458,8 @@
     el("speedReadout").textContent = `${speedNum.toFixed(2)}×`;
     el("btnSpeedReset").classList.toggle("hidden", Math.abs(speedNum - 1.0) < 0.01);
 
-    el("aspectLabel").textContent = s.aspect_ratio === "auto" ? "Auto" : s.aspect_ratio;
+    el("aspectLabel").textContent =
+      s.aspect_ratio === "auto" ? "Auto" : s.aspect_ratio === "fill" ? "Fill" : s.aspect_ratio;
     el("subDelayLabel").textContent = `${s.subtitle_delay_ms >= 0 ? "+" : ""}${s.subtitle_delay_ms} ms`;
     el("btnSubDelayReset").classList.toggle("hidden", s.subtitle_delay_ms === 0);
     el("audioDelayLabel").textContent = `${s.audio_delay_ms >= 0 ? "+" : ""}${s.audio_delay_ms} ms`;
@@ -637,7 +658,21 @@
       btn.textContent = label;
       btn.addEventListener("click", () => {
         post({ type: "set_aspect_ratio", aspect: val });
-        showOsd(`Aspect ${label}`);
+      });
+      grid.appendChild(btn);
+    }
+  }
+
+  function populateWindowSizeGrid() {
+    const grid = el("windowSizeGrid");
+    if (!grid || grid.childElementCount > 0) return;
+    for (const [preset, label] of WINDOW_PRESETS) {
+      const btn = document.createElement("button");
+      btn.type = "button";
+      btn.className = "aspect-pill";
+      btn.textContent = label;
+      btn.addEventListener("click", () => {
+        post({ type: "resize_window_preset", preset });
       });
       grid.appendChild(btn);
     }
@@ -970,11 +1005,33 @@
 
     const query = state.searchQuery.trim().toLowerCase();
 
+    function rankSearchMatch(text, q) {
+      if (!q) return 0;
+      const lower = String(text || "").toLowerCase();
+      const idx = lower.indexOf(q);
+      if (idx < 0) return Number.POSITIVE_INFINITY;
+      if (q.includes(" ")) return idx;
+      const words = lower.split(/[\s._\-\\/]+/).filter(Boolean);
+      const wordIndices = words.map((w) => w.indexOf(q)).filter((i) => i >= 0);
+      const wordRank =
+        wordIndices.length > 0 ? wordIndices.reduce((a, b) => a + b, 0) / wordIndices.length : idx;
+      return idx * 0.1 + wordRank;
+    }
+
     if (state.homeTab === "recent") {
       const allRecent = state.recent || [];
-      const items = allRecent.filter(
+      let items = allRecent.filter(
         (r) => !query || r.title.toLowerCase().includes(query) || r.source_id.toLowerCase().includes(query)
       );
+      if (query) {
+        items = items
+          .slice()
+          .sort(
+            (a, b) =>
+              Math.min(rankSearchMatch(a.title, query), rankSearchMatch(a.source_id, query) + 5) -
+              Math.min(rankSearchMatch(b.title, query), rankSearchMatch(b.source_id, query) + 5)
+          );
+      }
       if (allRecent.length === 0) {
         container.appendChild(
           buildEmptyState({
@@ -1187,6 +1244,15 @@
         }
         return true;
       });
+      if (query) {
+        items = items
+          .slice()
+          .sort(
+            (a, b) =>
+              Math.min(rankSearchMatch(a.title, query), rankSearchMatch(a.path, query) + 5) -
+              Math.min(rankSearchMatch(b.title, query), rankSearchMatch(b.path, query) + 5)
+          );
+      }
 
       if (items.length === 0) {
         container.appendChild(
@@ -1714,43 +1780,43 @@
       body.className = "modal-body";
       const groups = [
         {
-          title: "Playback & Speed",
+          title: "Playback & Tracks",
           items: [
             ["Play / Pause", ["Space", "K"]],
             ["Hold for 2× / 4× speed", ["Hold Space"]],
             ["Step speed ±0.25×", ["Shift+<", "Shift+>"]],
             ["Frame step (paused)", [",", "."]],
+            ["Cycle subtitles / audio", ["C", "A"]],
             ["Save frame screenshot", ["S"]],
           ],
         },
         {
-          title: "Seeking & Navigation",
+          title: "Seeking & Chapters",
           items: [
-            ["Seek backward / forward", ["Left", "Right"]],
-            ["Fine seek (0.2× step)", ["Shift+←", "Shift+→"]],
-            ["Large seek (2× step)", ["Ctrl+←", "Ctrl+→"]],
-            ["Jump to 0% – 90%", ["0–9"]],
-            ["Jump to start / end", ["Home", "End"]],
+            ["Seek backward / forward", ["←", "→"]],
+            ["Fine / Large seek", ["Shift+←/→", "Ctrl+←/→"]],
+            ["Previous / Next chapter", ["[", "]"]],
+            ["Previous / Next in queue", ["Shift+P", "Shift+N"]],
+            ["Jump to 0%–90% / Start–End", ["0–9", "Home/End"]],
           ],
         },
         {
           title: "Audio & Window",
           items: [
-            ["Volume ±5%", ["↑", "↓"]],
-            ["Mute / Unmute", ["M"]],
-            ["Toggle Fullscreen", ["F", "F11"]],
-            ["Mini-window PiP", ["P"]],
-            ["Return to Library", ["B"]],
+            ["Volume ±5% / Mute", ["↑/↓", "M"]],
+            ["Window 50% / 100% / 150% / Fit", ["Alt+1–4"]],
+            ["Resize window ±10%", ["Ctrl+−", "Ctrl+="]],
+            ["Fullscreen / Mini-window", ["F", "P"]],
+            ["Hide HUD / Return Home", ["Esc", "B"]],
           ],
         },
         {
           title: "Files & Panels",
           items: [
-            ["Open media file(s)", ["Ctrl+O"]],
-            ["Open stream URL", ["Ctrl+U"]],
-            ["Play Queue drawer", ["Q"]],
-            ["Media information", ["I"]],
-            ["Settings", ["Ctrl+,"]],
+            ["Open file(s) / Stream URL", ["Ctrl+O", "Ctrl+U"]],
+            ["Paste path or stream URL", ["Ctrl+V"]],
+            ["Play Queue / Media info", ["Q", "I"]],
+            ["Settings / Shortcuts", ["Ctrl+,", "?"]],
           ],
         },
       ];
@@ -2445,11 +2511,34 @@
         if (state.queueOpen) return setQueueOpen(false);
         if (state.isFullscreen) return post({ type: "set_fullscreen", fullscreen: false });
         if (state.isPip) return post({ type: "toggle_pip" });
+        if (state.mode === "player" && state.snapshot && state.snapshot.state === "playing") {
+          post({ type: "hide_controls" });
+        }
         return;
       }
 
       if (state.mode !== "player" || state.modalKind !== null) return;
       post({ type: "user_activity" });
+
+      // Window size presets (Alt+1..4 for 50%/100%/150%/Fit, Ctrl+=/− for ±10%)
+      if (e.altKey && !e.ctrlKey && !e.shiftKey) {
+        const presetMap = { "1": "50%", "2": "100%", "3": "150%", "4": "fit" };
+        if (presetMap[e.key]) {
+          e.preventDefault();
+          post({ type: "resize_window_preset", preset: presetMap[e.key] });
+          return;
+        }
+      }
+      if (e.ctrlKey && !e.altKey && (e.key === "=" || e.key === "+")) {
+        e.preventDefault();
+        post({ type: "resize_window_preset", preset: "step_up" });
+        return;
+      }
+      if (e.ctrlKey && !e.altKey && e.key === "-") {
+        e.preventDefault();
+        post({ type: "resize_window_preset", preset: "step_down" });
+        return;
+      }
 
       if (e.code === "Space" && !e.repeat) {
         e.preventDefault();
@@ -2485,6 +2574,24 @@
         const factor = e.ctrlKey ? 2 : e.shiftKey ? 0.2 : 1;
         const deltaMs = Math.round(step * factor * 1000);
         post({ type: "seek_relative_ms", delta_ms: deltaMs });
+      } else if (key === "]" || (e.ctrlKey && key === "PageDown")) {
+        e.preventDefault();
+        post({ type: "next_chapter" });
+      } else if (key === "[" || (e.ctrlKey && key === "PageUp")) {
+        e.preventDefault();
+        post({ type: "previous_chapter" });
+      } else if (e.shiftKey && lower === "n") {
+        e.preventDefault();
+        post({ type: "next_track" });
+      } else if (e.shiftKey && lower === "p") {
+        e.preventDefault();
+        post({ type: "previous_track" });
+      } else if (lower === "c" && !e.ctrlKey) {
+        e.preventDefault();
+        post({ type: "cycle_subtitle_track", forward: !e.shiftKey });
+      } else if (lower === "a" && !e.ctrlKey) {
+        e.preventDefault();
+        post({ type: "cycle_audio_track", forward: !e.shiftKey });
       } else if (key === "ArrowUp" || key === "+" || key === "=") {
         e.preventDefault();
         post({ type: "adjust_volume", delta: 5 });
@@ -2538,6 +2645,21 @@
         const target = Math.round((state.snapshot.duration_ms * pct) / 100);
         post({ type: "seek_absolute_ms", position_ms: target });
         showOsd(`${pct}%`);
+      }
+    });
+
+    // Ctrl+V quick-open for pasted stream URL or Windows file path (when not inside a text input)
+    window.addEventListener("paste", (e) => {
+      const tag = e.target && e.target.tagName;
+      if (tag === "INPUT" || tag === "TEXTAREA" || state.modalKind !== null) return;
+      const raw = e.clipboardData && e.clipboardData.getData("text");
+      if (!raw) return;
+      const cleaned = raw.trim().replace(/^["']|["']$/g, "");
+      const isStream = /^(https?|rtsp|rtsps|mms):\/\//i.test(cleaned);
+      const isWinPath = /^[a-zA-Z]:[\\/]|^\\\\/.test(cleaned);
+      if (isStream || isWinPath) {
+        e.preventDefault();
+        post({ type: "open_locations", locations: [cleaned], start_index: 0 });
       }
     });
 
@@ -2771,6 +2893,11 @@
     el("timeRemaining").addEventListener("click", () => {
       state.showRemaining = !state.showRemaining;
       renderPlaybackTick();
+      if (state.settings) {
+        const next = Object.assign({}, state.settings, { show_remaining_time: state.showRemaining });
+        state.settings = next;
+        post({ type: "update_settings", settings: next });
+      }
     });
     el("btnVolume").addEventListener("click", () => UI.PopoverManager.open("popoverVolume", el("btnVolume")));
     el("btnPopMute").addEventListener("click", () => post({ type: "toggle_mute" }));
@@ -2821,6 +2948,14 @@
       const open = panel.classList.contains("hidden");
       panel.classList.toggle("hidden", !open);
       el("btnMoreChapters").setAttribute("aria-expanded", open ? "true" : "false");
+      UI.PopoverManager.repositionActive();
+    });
+    populateWindowSizeGrid();
+    el("btnMoreWindowSize").addEventListener("click", () => {
+      const panel = el("moreWindowSizePanel");
+      const open = panel.classList.contains("hidden");
+      panel.classList.toggle("hidden", !open);
+      el("btnMoreWindowSize").setAttribute("aria-expanded", open ? "true" : "false");
       UI.PopoverManager.repositionActive();
     });
     el("btnMoreOpenUrl").addEventListener("click", openUrlModal);
@@ -2915,6 +3050,14 @@
             actionLabel: "Resume",
             ttlMs: 9000,
             onAction: () => post({ type: "seek_absolute_ms", position_ms: pos }),
+          });
+        } else if (msg.notification.kind === "screenshot_saved") {
+          const shotPath = msg.notification.path;
+          const fileName = String(shotPath || "").split(/[\\/]/).pop() || "screenshot.png";
+          pushToast(`Saved ${fileName}`, {
+            actionLabel: "Show in folder",
+            ttlMs: 6500,
+            onAction: () => post({ type: "reveal_in_explorer", path: shotPath }),
           });
         } else if (msg.notification.kind === "error") {
           pushToast(msg.notification.message, { error: true, ttlMs: 7000 });

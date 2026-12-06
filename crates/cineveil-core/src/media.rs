@@ -7,6 +7,8 @@ use std::path::Path;
 
 use serde::{Deserialize, Serialize};
 
+use crate::{MediaTrack, TrackKind};
+
 /// Supported audio file extensions (lowercase with leading dot).
 pub const SUPPORTED_AUDIO_EXTENSIONS: &[&str] = &[
     ".mp3", ".wav", ".wma", ".aac", ".mid", ".midi", ".mpa", ".ogg", ".oga", ".opus", ".weba",
@@ -464,6 +466,186 @@ impl TouchpadDetector {
     }
 }
 
+/// Aspect-preserving window resize preset inherited from Screenbox
+/// (`PlayerPageViewModel.HandleResizeKey` & `WindowService.ResizeWindow`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum WindowResizePreset {
+    /// Scale natural video dimensions (`0.5` = 50%, `1.0` = 100%, `1.5` = 150%).
+    VideoScale(f64),
+    /// Maximize inside monitor work area while preserving video aspect ratio.
+    FitWorkArea,
+    /// Grow or shrink current logical window size by a signed fraction (e.g., `+0.10`, `-0.10`).
+    StepCurrent(f64),
+}
+
+/// Compute aspect-preserving logical window dimensions `(width, height)` clamped to monitor
+/// work-area bounds and Cineveil's minimum usable window size (`420×260`).
+#[must_use]
+pub fn compute_resized_window_logical(
+    video_w: u32,
+    video_h: u32,
+    current_w: f64,
+    current_h: f64,
+    work_area_w: f64,
+    work_area_h: f64,
+    preset: WindowResizePreset,
+) -> Option<(f64, f64)> {
+    const MIN_W: f64 = 420.0;
+    const MIN_H: f64 = 260.0;
+    const PADDING: f64 = 16.0;
+
+    let max_w = (work_area_w - PADDING).max(MIN_W);
+    let max_h = (work_area_h - PADDING).max(MIN_H);
+
+    let (base_w, base_h, scalar) = match preset {
+        WindowResizePreset::VideoScale(s) => {
+            if video_w == 0 || video_h == 0 || !s.is_finite() || s <= 0.0 {
+                return None;
+            }
+            (f64::from(video_w), f64::from(video_h), s)
+        }
+        WindowResizePreset::FitWorkArea => {
+            let (bw, bh) = if video_w > 0 && video_h > 0 {
+                (f64::from(video_w), f64::from(video_h))
+            } else if current_w > 0.0 && current_h > 0.0 {
+                (current_w, current_h)
+            } else {
+                return None;
+            };
+            let fit = (max_w / bw).min(max_h / bh);
+            (bw, bh, fit)
+        }
+        WindowResizePreset::StepCurrent(step) => {
+            if !current_w.is_finite()
+                || !current_h.is_finite()
+                || current_w <= 0.0
+                || current_h <= 0.0
+                || !step.is_finite()
+            {
+                return None;
+            }
+            // Match Screenbox's rounded 10% aspect-preserving step calculation.
+            let step_w = (current_w * step.abs()).round();
+            let step_h = (current_h * step.abs()).round();
+            let frac = (step_w / current_w).min(step_h / current_h).max(0.02);
+            let s = if step >= 0.0 {
+                1.0 + frac
+            } else {
+                (1.0 - frac).max(0.2)
+            };
+            (current_w, current_h, s)
+        }
+    };
+
+    let aspect = base_w / base_h;
+    if !aspect.is_finite() || aspect <= 0.0 {
+        return None;
+    }
+
+    let mut target_w = base_w * scalar;
+    let mut target_h = target_w / aspect;
+
+    // Clamp to work area while preserving aspect ratio.
+    if target_w > max_w {
+        target_w = max_w;
+        target_h = target_w / aspect;
+    }
+    if target_h > max_h {
+        target_h = max_h;
+        target_w = target_h * aspect;
+    }
+
+    // Respect minimum playable window floor.
+    if target_w < MIN_W {
+        target_w = MIN_W;
+        target_h = (target_w / aspect).clamp(MIN_H, max_h);
+    }
+    if target_h < MIN_H {
+        target_h = MIN_H;
+        target_w = (target_h * aspect).clamp(MIN_W, max_w);
+    }
+
+    Some((target_w.round(), target_h.round()))
+}
+
+/// Format a human-readable track caption (`"Title (LANG)"` or `"Track N"`).
+#[must_use]
+pub fn format_track_label(track: &MediaTrack, fallback_index: usize) -> String {
+    let base = if !track.title.trim().is_empty() {
+        track.title.trim().to_owned()
+    } else if !track.language.trim().is_empty() {
+        track.language.trim().to_uppercase()
+    } else {
+        format!("Track {}", fallback_index + 1)
+    };
+    if !track.language.trim().is_empty()
+        && !base
+            .to_ascii_lowercase()
+            .contains(&track.language.trim().to_ascii_lowercase())
+    {
+        format!("{base} ({})", track.language.trim().to_uppercase())
+    } else {
+        base
+    }
+}
+
+/// Cycle subtitle track selection (`Off -> Track 0 -> ... -> Track N-1 -> Off`),
+/// inheriting `PlayerControlsViewModel.HandleSubtitleToggleKey` ergonomics.
+/// Returns `None` if the active media has no subtitle tracks.
+#[must_use]
+pub fn cycle_subtitle_track_id(
+    tracks: &[MediaTrack],
+    forward: bool,
+) -> Option<(Option<i64>, Option<String>)> {
+    let subs: Vec<&MediaTrack> = tracks
+        .iter()
+        .filter(|t| t.kind == TrackKind::Subtitle)
+        .collect();
+    if subs.is_empty() {
+        return None;
+    }
+    let current_pos = subs.iter().position(|t| t.selected);
+    let next_pos: Option<usize> = if forward {
+        match current_pos {
+            None => Some(0),
+            Some(i) if i + 1 < subs.len() => Some(i + 1),
+            Some(_) => None,
+        }
+    } else {
+        match current_pos {
+            None => Some(subs.len() - 1),
+            Some(0) => None,
+            Some(i) => Some(i - 1),
+        }
+    };
+    match next_pos {
+        None => Some((None, None)),
+        Some(idx) => Some((Some(subs[idx].id), Some(format_track_label(subs[idx], idx)))),
+    }
+}
+
+/// Cycle audio track selection across available audio tracks (`Track 0 -> ... -> Track N-1 -> Track 0`).
+/// Returns `None` if fewer than 2 audio tracks exist.
+#[must_use]
+pub fn cycle_audio_track_id(tracks: &[MediaTrack], forward: bool) -> Option<(i64, String)> {
+    let audio: Vec<&MediaTrack> = tracks
+        .iter()
+        .filter(|t| t.kind == TrackKind::Audio)
+        .collect();
+    if audio.len() < 2 {
+        return None;
+    }
+    let cur = audio.iter().position(|t| t.selected).unwrap_or(0);
+    let next = if forward {
+        (cur + 1) % audio.len()
+    } else if cur == 0 {
+        audio.len() - 1
+    } else {
+        cur - 1
+    };
+    Some((audio[next].id, format_track_label(audio[next], next)))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -594,5 +776,181 @@ mod tests {
         assert!(det.is_touchpad_delta(120, 700));
         // Past 300ms timeout returns to mouse wheel
         assert!(!det.is_touchpad_delta(120, 1100));
+    }
+
+    #[test]
+    fn window_resize_presets_preserve_aspect_and_clamp_to_work_area() {
+        // 1920x1080 on 2194x1234 logical work area (4K @ 175%)
+        assert_eq!(
+            compute_resized_window_logical(
+                1920,
+                1080,
+                1280.0,
+                720.0,
+                2194.0,
+                1190.0,
+                WindowResizePreset::VideoScale(0.5)
+            ),
+            Some((960.0, 540.0))
+        );
+        assert_eq!(
+            compute_resized_window_logical(
+                1920,
+                1080,
+                1280.0,
+                720.0,
+                2194.0,
+                1190.0,
+                WindowResizePreset::VideoScale(1.0)
+            ),
+            Some((1920.0, 1080.0))
+        );
+        // 150% of 1080p exceeds 1190-16 height -> clamps height cleanly while keeping 16:9
+        let (w, h) = compute_resized_window_logical(
+            1920,
+            1080,
+            1280.0,
+            720.0,
+            2194.0,
+            1190.0,
+            WindowResizePreset::VideoScale(1.5),
+        )
+        .unwrap();
+        assert!(w <= 2178.0 && h <= 1174.0);
+        assert!(((w / h) - (16.0 / 9.0)).abs() < 0.02);
+
+        // Fit work area on 4K stream
+        let (fw, fh) = compute_resized_window_logical(
+            3840,
+            2160,
+            1280.0,
+            720.0,
+            2194.0,
+            1190.0,
+            WindowResizePreset::FitWorkArea,
+        )
+        .unwrap();
+        assert!(fw <= 2178.0 && fh <= 1174.0);
+        assert!(fh >= 1170.0);
+
+        // Step up +10% and down -10%
+        let (up_w, up_h) = compute_resized_window_logical(
+            1920,
+            1080,
+            1000.0,
+            563.0,
+            2194.0,
+            1190.0,
+            WindowResizePreset::StepCurrent(0.1),
+        )
+        .unwrap();
+        assert!(up_w > 1080.0 && up_h > 610.0);
+        let (dn_w, dn_h) = compute_resized_window_logical(
+            1920,
+            1080,
+            430.0,
+            270.0,
+            2194.0,
+            1190.0,
+            WindowResizePreset::StepCurrent(-0.2),
+        )
+        .unwrap();
+        assert!(dn_w >= 420.0 && dn_h >= 260.0);
+    }
+
+    #[test]
+    fn subtitle_and_audio_track_cycling_matches_screenbox_contract() {
+        let mut tracks = vec![
+            MediaTrack {
+                id: 1,
+                kind: TrackKind::Audio,
+                title: "English".to_owned(),
+                language: "eng".to_owned(),
+                codec: "aac".to_owned(),
+                selected: true,
+                external: false,
+                default_track: true,
+            },
+            MediaTrack {
+                id: 2,
+                kind: TrackKind::Audio,
+                title: "Japanese".to_owned(),
+                language: "jpn".to_owned(),
+                codec: "aac".to_owned(),
+                selected: false,
+                external: false,
+                default_track: false,
+            },
+            MediaTrack {
+                id: 10,
+                kind: TrackKind::Subtitle,
+                title: "English".to_owned(),
+                language: "eng".to_owned(),
+                codec: "subrip".to_owned(),
+                selected: false,
+                external: false,
+                default_track: false,
+            },
+            MediaTrack {
+                id: 11,
+                kind: TrackKind::Subtitle,
+                title: "Chinese".to_owned(),
+                language: "zho".to_owned(),
+                codec: "ass".to_owned(),
+                selected: false,
+                external: false,
+                default_track: false,
+            },
+        ];
+
+        // Forward: Off -> 10 -> 11 -> Off
+        assert_eq!(cycle_subtitle_track_id(&tracks, true).unwrap().0, Some(10));
+        tracks[2].selected = true;
+        assert_eq!(cycle_subtitle_track_id(&tracks, true).unwrap().0, Some(11));
+        tracks[2].selected = false;
+        tracks[3].selected = true;
+        assert_eq!(cycle_subtitle_track_id(&tracks, true).unwrap().0, None);
+
+        // Backward from Off -> last track (11)
+        tracks[3].selected = false;
+        assert_eq!(cycle_subtitle_track_id(&tracks, false).unwrap().0, Some(11));
+
+        // Audio cycling
+        let (next_aud, label) = cycle_audio_track_id(&tracks, true).unwrap();
+        assert_eq!(next_aud, 2);
+        assert!(label.contains("Japanese"));
+    }
+
+    proptest::proptest! {
+        #[test]
+        fn window_resize_always_respects_bounds_and_min_floor(
+            vw in 160u32..=7680u32,
+            vh in 120u32..=4320u32,
+            max_w in 640u32..=4096u32,
+            max_h in 400u32..=2160u32,
+            preset_kind in 0u8..=5u8,
+        ) {
+            let preset = match preset_kind {
+                0 => WindowResizePreset::VideoScale(0.5),
+                1 => WindowResizePreset::VideoScale(1.0),
+                2 => WindowResizePreset::VideoScale(1.5),
+                3 => WindowResizePreset::FitWorkArea,
+                4 => WindowResizePreset::StepCurrent(0.1),
+                _ => WindowResizePreset::StepCurrent(-0.1),
+            };
+            let (tw, th) = compute_resized_window_logical(
+                vw,
+                vh,
+                1280.0,
+                720.0,
+                f64::from(max_w),
+                f64::from(max_h),
+                preset,
+            )
+            .expect("valid positive dimensions always compute");
+            proptest::prop_assert!(tw.is_finite() && th.is_finite());
+            proptest::prop_assert!(tw >= 420.0 && tw <= f64::from(max_w));
+            proptest::prop_assert!(th >= 260.0 && th <= f64::from(max_h));
+        }
     }
 }
