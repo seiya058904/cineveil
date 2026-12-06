@@ -1,13 +1,23 @@
-//! Core engine-agnostic domain models, playback state machine, queue logic,
-//! progress persistence, and behavioral contracts for Cineveil.
-//!
-//! Full contract implementation lands in Stage 2; Stage 1 shares foundational
-//! playback primitives with `cineveil-engine`.
+//! Cineveil engine-agnostic core: domain models, playback state machine, queue,
+//! resume tracker, chapters, subtitles, M3U playlists, SQLite persistence, library
+//! scanning, settings, and interaction state machine.
+
+pub mod chapters;
+pub mod controller;
+pub mod controls;
+pub mod library;
+pub mod media;
+pub mod persistence;
+pub mod playlist;
+pub mod progress;
+pub mod queue;
+pub mod settings;
+pub mod subtitles;
 
 use serde::{Deserialize, Serialize};
 
 /// Monotonic playback session generation used to fence stale asynchronous
-/// engine events from contaminating a newly opened media item.
+/// engine events from contaminating a newly opened media item (`PLAYBACK-STATE-001`).
 #[derive(
     Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default, Serialize, Deserialize,
 )]

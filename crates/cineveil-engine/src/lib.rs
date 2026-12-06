@@ -7,6 +7,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::thread::{self, JoinHandle};
 
+use cineveil_core::controller::{BackendEvent, PlaybackBackend};
 use cineveil_core::{MediaTrack, PlaybackState, RawChapter, SessionGeneration, TrackKind};
 use ffi::{
     FfiError, LibMpvApi, MPV_END_FILE_REASON_EOF, MPV_END_FILE_REASON_ERROR, MPV_FORMAT_DOUBLE,
@@ -382,10 +383,6 @@ impl MpvEngine {
                             });
                         }
                         MPV_END_FILE_REASON_ERROR => {
-                            on_event(EngineEvent::StateChanged {
-                                generation: cur_gen,
-                                state: PlaybackState::Error,
-                            });
                             on_event(EngineEvent::MediaFailed {
                                 generation: cur_gen,
                                 code: error_code,
@@ -806,6 +803,134 @@ impl MpvEngine {
             is_hdr,
             dropped_frames: ctx.get_property_i64("frame-drop-count").unwrap_or(0),
         }
+    }
+}
+
+impl EngineEvent {
+    /// Convert a low-level engine event into an engine-neutral `cineveil_core::controller::BackendEvent`.
+    #[must_use]
+    pub fn into_backend_event(self) -> Option<BackendEvent> {
+        match self {
+            Self::StateChanged { generation, state } => {
+                Some(BackendEvent::StateChanged { generation, state })
+            }
+            Self::PositionChanged {
+                generation,
+                position_ms,
+            } => Some(BackendEvent::PositionChanged {
+                generation,
+                position_ms,
+            }),
+            Self::DurationChanged {
+                generation,
+                duration_ms,
+            } => Some(BackendEvent::DurationChanged {
+                generation,
+                duration_ms,
+            }),
+            Self::SeekableChanged {
+                generation,
+                seekable,
+            } => Some(BackendEvent::SeekableChanged {
+                generation,
+                seekable,
+            }),
+            Self::BufferingChanged {
+                generation,
+                buffering,
+                percent,
+            } => Some(BackendEvent::BufferingChanged {
+                generation,
+                buffering,
+                percent,
+            }),
+            Self::VolumeChanged { volume, muted } => {
+                Some(BackendEvent::VolumeChanged { volume, muted })
+            }
+            Self::SpeedChanged { speed } => Some(BackendEvent::SpeedChanged { speed }),
+            Self::TracksChanged { generation, tracks } => {
+                Some(BackendEvent::TracksChanged { generation, tracks })
+            }
+            Self::ChaptersChanged {
+                generation,
+                chapters,
+            } => Some(BackendEvent::ChaptersChanged {
+                generation,
+                chapters,
+            }),
+            Self::MediaLoaded { generation } => Some(BackendEvent::MediaLoaded { generation }),
+            Self::MediaEnded { generation } => Some(BackendEvent::MediaEnded { generation }),
+            Self::MediaFailed {
+                generation,
+                message,
+                ..
+            } => Some(BackendEvent::MediaFailed {
+                generation,
+                message,
+            }),
+            Self::VideoReconfig { .. } | Self::SeekCompleted { .. } | Self::EngineLog { .. } => {
+                None
+            }
+        }
+    }
+}
+
+impl PlaybackBackend for MpvEngine {
+    fn open(&mut self, location: &str, start_paused: bool) -> Result<SessionGeneration, String> {
+        MpvEngine::open(self, location, start_paused).map_err(|e| e.to_string())
+    }
+    fn play(&mut self) -> Result<(), String> {
+        MpvEngine::play(self).map_err(|e| e.to_string())
+    }
+    fn pause(&mut self) -> Result<(), String> {
+        MpvEngine::pause(self).map_err(|e| e.to_string())
+    }
+    fn stop(&mut self) -> Result<(), String> {
+        MpvEngine::stop(self).map_err(|e| e.to_string())
+    }
+    fn seek_absolute_ms(&mut self, position_ms: i64) -> Result<(), String> {
+        MpvEngine::seek_absolute_ms(self, position_ms).map_err(|e| e.to_string())
+    }
+    fn frame_step_forward(&mut self) -> Result<(), String> {
+        MpvEngine::frame_step_forward(self).map_err(|e| e.to_string())
+    }
+    fn frame_step_backward(&mut self) -> Result<(), String> {
+        MpvEngine::frame_step_backward(self).map_err(|e| e.to_string())
+    }
+    fn set_volume(&mut self, volume: f64) -> Result<(), String> {
+        MpvEngine::set_volume(self, volume).map_err(|e| e.to_string())
+    }
+    fn set_muted(&mut self, muted: bool) -> Result<(), String> {
+        MpvEngine::set_muted(self, muted).map_err(|e| e.to_string())
+    }
+    fn set_speed(&mut self, speed: f64) -> Result<(), String> {
+        MpvEngine::set_speed(self, speed).map_err(|e| e.to_string())
+    }
+    fn set_audio_track(&mut self, track_id: Option<i64>) -> Result<(), String> {
+        MpvEngine::set_audio_track(self, track_id).map_err(|e| e.to_string())
+    }
+    fn set_subtitle_track(&mut self, track_id: Option<i64>) -> Result<(), String> {
+        MpvEngine::set_subtitle_track(self, track_id).map_err(|e| e.to_string())
+    }
+    fn set_subtitle_delay_secs(&mut self, delay_secs: f64) -> Result<(), String> {
+        MpvEngine::set_subtitle_delay_secs(self, delay_secs).map_err(|e| e.to_string())
+    }
+    fn set_audio_delay_secs(&mut self, delay_secs: f64) -> Result<(), String> {
+        MpvEngine::set_audio_delay_secs(self, delay_secs).map_err(|e| e.to_string())
+    }
+    fn add_external_subtitle(&mut self, path: &Path, select: bool) -> Result<(), String> {
+        MpvEngine::add_external_subtitle(self, path, select).map_err(|e| e.to_string())
+    }
+    fn set_aspect_override(&mut self, aspect: &str) -> Result<(), String> {
+        MpvEngine::set_aspect_override(self, aspect).map_err(|e| e.to_string())
+    }
+    fn screenshot_to_file(
+        &mut self,
+        output_path: &Path,
+        include_subtitles: bool,
+    ) -> Result<(), String> {
+        MpvEngine::screenshot_to_file(self, output_path, include_subtitles)
+            .map_err(|e| e.to_string())
     }
 }
 

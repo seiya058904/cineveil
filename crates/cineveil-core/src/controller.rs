@@ -1,0 +1,1163 @@
+//! Engine-agnostic playback coordinator (`PLAYBACK-STATE-001`, `PLAYBACK-RESUME-001`,
+//! `QUEUE-NAV-001`, `SUBTITLE-MATCH-001`, `CHAPTER-SANITIZE-001`).
+//!
+//! Unifies `PlayQueue`, `ProgressTracker`, `ControlsState`, `AppSettings`, and `CineveilDb`
+//! behind a narrow `PlaybackBackend` trait so the entire application core can be verified
+//! deterministically with `MockBackend` AND driven live by `cineveil-engine::MpvEngine`.
+
+use std::path::{Path, PathBuf};
+
+use serde::{Deserialize, Serialize};
+use tracing::warn;
+
+use crate::chapters::{Chapter, chapter_index_at, sanitize_chapters};
+use crate::controls::{ControlsState, HoldKeyOutcome};
+use crate::library::discover_sibling_subtitles;
+use crate::media::{MediaKind, is_non_file_uri, is_supported_playlist, media_kind_for_path};
+use crate::persistence::{CineveilDb, MAX_RECENT_ENTRIES, RecentEntry, now_unix_ms};
+use crate::playlist::parse_m3u_content;
+use crate::progress::{ProgressPolicy, ProgressTracker};
+use crate::queue::{
+    MediaItem, NavigationAction, PlayQueue, QueueOrigin, QueueSlotId, RecentKind, RepeatMode,
+};
+use crate::settings::AppSettings;
+use crate::subtitles::find_preferred_subtitle_index;
+use crate::{MediaTrack, PlaybackState, RawChapter, SessionGeneration, TrackKind};
+
+/// Narrow trait implemented by `cineveil-engine::MpvEngine` and `MockBackend`.
+pub trait PlaybackBackend {
+    fn open(&mut self, location: &str, start_paused: bool) -> Result<SessionGeneration, String>;
+    fn play(&mut self) -> Result<(), String>;
+    fn pause(&mut self) -> Result<(), String>;
+    fn stop(&mut self) -> Result<(), String>;
+    fn seek_absolute_ms(&mut self, position_ms: i64) -> Result<(), String>;
+    fn frame_step_forward(&mut self) -> Result<(), String>;
+    fn frame_step_backward(&mut self) -> Result<(), String>;
+    fn set_volume(&mut self, volume: f64) -> Result<(), String>;
+    fn set_muted(&mut self, muted: bool) -> Result<(), String>;
+    fn set_speed(&mut self, speed: f64) -> Result<(), String>;
+    fn set_audio_track(&mut self, track_id: Option<i64>) -> Result<(), String>;
+    fn set_subtitle_track(&mut self, track_id: Option<i64>) -> Result<(), String>;
+    fn set_subtitle_delay_secs(&mut self, delay_secs: f64) -> Result<(), String>;
+    fn set_audio_delay_secs(&mut self, delay_secs: f64) -> Result<(), String>;
+    fn add_external_subtitle(&mut self, path: &Path, select: bool) -> Result<(), String>;
+    fn set_aspect_override(&mut self, aspect: &str) -> Result<(), String>;
+    fn screenshot_to_file(
+        &mut self,
+        output_path: &Path,
+        include_subtitles: bool,
+    ) -> Result<(), String>;
+}
+
+/// Engine-neutral event fed into `PlayerController::on_backend_event`.
+#[derive(Debug, Clone)]
+pub enum BackendEvent {
+    StateChanged {
+        generation: SessionGeneration,
+        state: PlaybackState,
+    },
+    PositionChanged {
+        generation: SessionGeneration,
+        position_ms: i64,
+    },
+    DurationChanged {
+        generation: SessionGeneration,
+        duration_ms: i64,
+    },
+    SeekableChanged {
+        generation: SessionGeneration,
+        seekable: bool,
+    },
+    BufferingChanged {
+        generation: SessionGeneration,
+        buffering: bool,
+        percent: i64,
+    },
+    VolumeChanged {
+        volume: f64,
+        muted: bool,
+    },
+    SpeedChanged {
+        speed: f64,
+    },
+    TracksChanged {
+        generation: SessionGeneration,
+        tracks: Vec<MediaTrack>,
+    },
+    ChaptersChanged {
+        generation: SessionGeneration,
+        chapters: Vec<RawChapter>,
+    },
+    MediaLoaded {
+        generation: SessionGeneration,
+    },
+    MediaEnded {
+        generation: SessionGeneration,
+    },
+    MediaFailed {
+        generation: SessionGeneration,
+        message: String,
+    },
+}
+
+/// Non-intrusive notification emitted to the UI (resume prompt, subtitle loaded, errors).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum AppNotification {
+    ResumeAvailable { location: String, position_ms: i64 },
+    Info { message: String },
+    Error { message: String },
+}
+
+/// Serializable state snapshot pushed to the frontend UI over IPC.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PlayerSnapshot {
+    pub state: PlaybackState,
+    pub position_ms: i64,
+    pub duration_ms: i64,
+    pub seekable: bool,
+    pub buffering: bool,
+    pub buffering_percent: i64,
+    pub volume: i32,
+    pub max_volume: i32,
+    pub muted: bool,
+    pub speed: f64,
+    pub subtitle_delay_ms: i64,
+    pub audio_delay_ms: i64,
+    pub aspect_ratio: String,
+    pub current_title: String,
+    pub current_location: String,
+    pub current_index: Option<usize>,
+    pub queue_len: usize,
+    pub can_next: bool,
+    pub can_previous: bool,
+    pub shuffle: bool,
+    pub repeat_mode: RepeatMode,
+    pub tracks: Vec<MediaTrack>,
+    pub chapters: Vec<Chapter>,
+    pub current_chapter_index: Option<usize>,
+    pub controls_hidden: bool,
+    pub last_error: Option<String>,
+}
+
+/// Core application playback coordinator with strict `SessionGeneration` fencing.
+pub struct PlayerController<B: PlaybackBackend> {
+    backend: B,
+    db: Option<CineveilDb>,
+    settings: AppSettings,
+    queue: PlayQueue,
+    progress: ProgressTracker,
+    controls: ControlsState,
+
+    active_generation: SessionGeneration,
+    state: PlaybackState,
+    position_ms: i64,
+    duration_ms: i64,
+    seekable: bool,
+    buffering: bool,
+    buffering_percent: i64,
+    speed: f64,
+    subtitle_delay_ms: i64,
+    audio_delay_ms: i64,
+    aspect_ratio: String,
+    tracks: Vec<MediaTrack>,
+    chapters: Vec<Chapter>,
+    pending_resume_ms: Option<i64>,
+    preferred_sub_applied: bool,
+    last_error: Option<String>,
+    pending_notifications: Vec<AppNotification>,
+}
+
+impl<B: PlaybackBackend> PlayerController<B> {
+    pub fn new(mut backend: B, db: Option<CineveilDb>, mut settings: AppSettings) -> Self {
+        settings.sanitize();
+        let mut progress = ProgressTracker::default();
+        if let Some(ref db_ref) = db
+            && let Ok(loaded) = db_ref.load_playback_progress()
+        {
+            progress.load_snapshot(loaded);
+        }
+
+        let _ = backend.set_volume(f64::from(settings.volume));
+        let _ = backend.set_muted(settings.muted);
+
+        let mut queue = PlayQueue::new();
+        queue.set_repeat_mode(settings.repeat_mode);
+
+        let controls = ControlsState::with_hide_delay_ms(settings.controls_hide_delay_secs * 1000);
+
+        Self {
+            backend,
+            db,
+            settings,
+            queue,
+            progress,
+            controls,
+            active_generation: SessionGeneration(0),
+            state: PlaybackState::Idle,
+            position_ms: 0,
+            duration_ms: 0,
+            seekable: false,
+            buffering: false,
+            buffering_percent: 0,
+            speed: 1.0,
+            subtitle_delay_ms: 0,
+            audio_delay_ms: 0,
+            aspect_ratio: "auto".to_owned(),
+            tracks: Vec::new(),
+            chapters: Vec::new(),
+            pending_resume_ms: None,
+            preferred_sub_applied: false,
+            last_error: None,
+            pending_notifications: Vec::new(),
+        }
+    }
+
+    pub fn backend(&self) -> &B {
+        &self.backend
+    }
+
+    pub fn backend_mut(&mut self) -> &mut B {
+        &mut self.backend
+    }
+
+    pub fn db(&self) -> Option<&CineveilDb> {
+        self.db.as_ref()
+    }
+
+    pub fn settings(&self) -> &AppSettings {
+        &self.settings
+    }
+
+    pub fn update_settings(&mut self, mut next: AppSettings) {
+        next.sanitize();
+        self.queue.set_repeat_mode(next.repeat_mode);
+        self.controls.hide_delay_ms = next.controls_hide_delay_secs * 1000;
+        let _ = self.backend.set_volume(f64::from(next.volume));
+        let _ = self.backend.set_muted(next.muted);
+        self.settings = next;
+    }
+
+    pub fn queue(&self) -> &PlayQueue {
+        &self.queue
+    }
+
+    pub fn controls(&self) -> &ControlsState {
+        &self.controls
+    }
+
+    pub fn controls_mut(&mut self) -> &mut ControlsState {
+        &mut self.controls
+    }
+
+    pub fn drain_notifications(&mut self) -> Vec<AppNotification> {
+        std::mem::take(&mut self.pending_notifications)
+    }
+
+    #[must_use]
+    pub fn snapshot(&self) -> PlayerSnapshot {
+        let current = self.queue.current_item();
+        PlayerSnapshot {
+            state: self.state,
+            position_ms: self.position_ms,
+            duration_ms: self.duration_ms,
+            seekable: self.seekable,
+            buffering: self.buffering,
+            buffering_percent: self.buffering_percent,
+            volume: self.settings.volume,
+            max_volume: self.settings.max_volume,
+            muted: self.settings.muted,
+            speed: self.speed,
+            subtitle_delay_ms: self.subtitle_delay_ms,
+            audio_delay_ms: self.audio_delay_ms,
+            aspect_ratio: self.aspect_ratio.clone(),
+            current_title: current.map(|c| c.media.title.clone()).unwrap_or_default(),
+            current_location: current
+                .map(|c| c.media.location.clone())
+                .unwrap_or_default(),
+            current_index: self.queue.current_index(),
+            queue_len: self.queue.len(),
+            can_next: self.queue.can_next(),
+            can_previous: self.queue.can_previous(),
+            shuffle: self.queue.shuffle_mode(),
+            repeat_mode: self.queue.repeat_mode(),
+            tracks: self.tracks.clone(),
+            chapters: self.chapters.clone(),
+            current_chapter_index: chapter_index_at(&self.chapters, self.position_ms),
+            controls_hidden: self.controls.controls_hidden,
+            last_error: self.last_error.clone(),
+        }
+    }
+
+    /// Open one or more local paths or URLs, expanding static `.m3u`/`.m3u8` playlists
+    /// while preserving HLS manifests untouched.
+    pub fn open_locations(
+        &mut self,
+        locations: Vec<String>,
+        start_index: usize,
+        origin: Option<QueueOrigin>,
+        now_ms: u64,
+    ) -> Result<(), String> {
+        if locations.is_empty() {
+            return Err("no media locations provided".to_owned());
+        }
+        self.flush_current_progress(now_ms);
+
+        // Single `.m3u`/`.m3u8` local file expansion with HLS guard
+        if locations.len() == 1 && !is_non_file_uri(&locations[0]) {
+            let p = Path::new(&locations[0]);
+            if p.extension()
+                .and_then(|e| e.to_str())
+                .is_some_and(is_supported_playlist)
+                && let Ok(content) = std::fs::read_to_string(p)
+            {
+                let expanded = parse_m3u_content(&content, p.parent());
+                if !expanded.is_empty() {
+                    let stem = p
+                        .file_stem()
+                        .map(|s| s.to_string_lossy().into_owned())
+                        .unwrap_or_else(|| "Playlist".to_owned());
+                    let items: Vec<MediaItem> = expanded
+                        .into_iter()
+                        .map(|e| {
+                            let kind = if is_non_file_uri(&e.location) {
+                                MediaKind::Video
+                            } else {
+                                media_kind_for_path(Path::new(&e.location))
+                            };
+                            let mut item = MediaItem::from_location(e.location, kind);
+                            if let Some(t) = e.title {
+                                item.title = t;
+                            }
+                            item.duration_ms = e.duration_ms;
+                            item
+                        })
+                        .collect();
+                    let pl_origin = origin.or_else(|| {
+                        Some(QueueOrigin::media_collection(&stem, Some(&locations[0])))
+                    });
+                    self.queue.replace_all(items, Some(0), pl_origin);
+                    return self.open_current_queue_item(now_ms);
+                }
+            }
+        }
+
+        let items: Vec<MediaItem> = locations
+            .into_iter()
+            .map(|loc| {
+                let kind = if is_non_file_uri(&loc) {
+                    MediaKind::Video
+                } else {
+                    media_kind_for_path(Path::new(&loc))
+                };
+                MediaItem::from_location(loc, kind)
+            })
+            .collect();
+
+        let clamped_start = start_index.min(items.len() - 1);
+        self.queue.replace_all(items, Some(clamped_start), origin);
+        self.open_current_queue_item(now_ms)
+    }
+
+    pub fn play_queue_index(&mut self, index: usize, now_ms: u64) -> Result<(), String> {
+        self.flush_current_progress(now_ms);
+        if self.queue.select_index(index).is_none() {
+            return Err(format!("queue index {index} out of bounds"));
+        }
+        self.open_current_queue_item(now_ms)
+    }
+
+    pub fn remove_queue_slot(&mut self, slot_id: QueueSlotId, now_ms: u64) {
+        let was_current = self
+            .queue
+            .current_item()
+            .is_some_and(|c| c.slot_id == slot_id);
+        if was_current {
+            self.flush_current_progress(now_ms);
+        }
+        self.queue.remove_slot(slot_id);
+        if was_current {
+            if self.queue.current_item().is_some() {
+                let _ = self.open_current_queue_item(now_ms);
+            } else {
+                let _ = self.stop(now_ms);
+            }
+        }
+    }
+
+    pub fn enqueue_locations(&mut self, locations: Vec<String>, origin: Option<QueueOrigin>) {
+        let items: Vec<MediaItem> = locations
+            .into_iter()
+            .map(|loc| {
+                let kind = if is_non_file_uri(&loc) {
+                    MediaKind::Video
+                } else {
+                    media_kind_for_path(Path::new(&loc))
+                };
+                MediaItem::from_location(loc, kind)
+            })
+            .collect();
+        self.queue.enqueue(items, origin);
+    }
+
+    pub fn toggle_play_pause(&mut self, now_ms: u64) -> Result<(), String> {
+        match self.state {
+            PlaybackState::Playing => {
+                self.flush_current_progress(now_ms);
+                self.backend.pause()?;
+                self.state = PlaybackState::Paused;
+                self.controls.set_playing(false, now_ms);
+            }
+            PlaybackState::Paused | PlaybackState::Ended => {
+                if self.state == PlaybackState::Ended {
+                    let _ = self.backend.seek_absolute_ms(0);
+                    self.position_ms = 0;
+                }
+                self.backend.play()?;
+                self.state = PlaybackState::Playing;
+                self.controls.set_playing(true, now_ms);
+            }
+            PlaybackState::Idle if self.queue.current_item().is_some() => {
+                self.open_current_queue_item(now_ms)?;
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
+    pub fn pause(&mut self, now_ms: u64) -> Result<(), String> {
+        self.flush_current_progress(now_ms);
+        self.backend.pause()?;
+        self.state = PlaybackState::Paused;
+        self.controls.set_playing(false, now_ms);
+        Ok(())
+    }
+
+    pub fn play(&mut self, now_ms: u64) -> Result<(), String> {
+        self.backend.play()?;
+        self.state = PlaybackState::Playing;
+        self.controls.set_playing(true, now_ms);
+        Ok(())
+    }
+
+    pub fn stop(&mut self, now_ms: u64) -> Result<(), String> {
+        self.flush_current_progress(now_ms);
+        self.active_generation = self.active_generation.next();
+        self.backend.stop()?;
+        self.state = PlaybackState::Idle;
+        self.position_ms = 0;
+        self.duration_ms = 0;
+        self.seekable = false;
+        self.tracks.clear();
+        self.chapters.clear();
+        self.pending_resume_ms = None;
+        self.controls.set_playing(false, now_ms);
+        Ok(())
+    }
+
+    pub fn seek_absolute_ms(&mut self, target_ms: i64) -> Result<i64, String> {
+        let clamped = if self.duration_ms > 0 {
+            target_ms.clamp(0, self.duration_ms)
+        } else {
+            target_ms.max(0)
+        };
+        if self.state == PlaybackState::Ended && clamped < self.duration_ms {
+            let _ = self.backend.play();
+        }
+        self.backend.seek_absolute_ms(clamped)?;
+        self.position_ms = clamped;
+        Ok(clamped)
+    }
+
+    pub fn seek_relative_ms(&mut self, delta_ms: i64, now_ms: u64) -> Result<(i64, i64), String> {
+        let (target, cumulative) = self.controls.compute_relative_seek(
+            self.position_ms,
+            self.duration_ms,
+            delta_ms,
+            now_ms,
+        );
+        self.seek_absolute_ms(target)?;
+        Ok((target, cumulative))
+    }
+
+    pub fn next_track(&mut self, now_ms: u64) -> Result<NavigationAction, String> {
+        self.flush_current_progress(now_ms);
+        let action = self.queue.step_next();
+        if let NavigationAction::SelectIndex(_) = action {
+            self.open_current_queue_item(now_ms)?;
+        }
+        Ok(action)
+    }
+
+    pub fn previous_track(&mut self, now_ms: u64) -> Result<NavigationAction, String> {
+        let is_playing = self.state == PlaybackState::Playing;
+        let action = self.queue.previous(is_playing, self.position_ms);
+        match action {
+            NavigationAction::RestartCurrent => {
+                self.seek_absolute_ms(0)?;
+            }
+            NavigationAction::SelectIndex(_) => {
+                self.flush_current_progress(now_ms);
+                self.open_current_queue_item(now_ms)?;
+            }
+            _ => {}
+        }
+        Ok(action)
+    }
+
+    pub fn set_volume(&mut self, volume: i32) -> Result<i32, String> {
+        let clamped = volume.clamp(0, self.settings.max_volume.clamp(100, 200));
+        self.settings.volume = clamped;
+        if clamped > 0 && self.settings.muted {
+            self.settings.muted = false;
+            self.backend.set_muted(false)?;
+        }
+        self.backend.set_volume(f64::from(clamped))?;
+        Ok(clamped)
+    }
+
+    pub fn adjust_volume(&mut self, delta: i32) -> Result<i32, String> {
+        let next =
+            ControlsState::step_volume(self.settings.volume, delta, self.settings.max_volume);
+        self.set_volume(next)
+    }
+
+    pub fn toggle_mute(&mut self) -> Result<bool, String> {
+        let next = !self.settings.muted;
+        self.settings.muted = next;
+        self.backend.set_muted(next)?;
+        Ok(next)
+    }
+
+    pub fn set_speed(&mut self, speed: f64) -> Result<f64, String> {
+        let clamped = ((speed * 100.0).round() / 100.0).clamp(0.25, 4.0);
+        self.speed = clamped;
+        self.backend.set_speed(clamped)?;
+        Ok(clamped)
+    }
+
+    pub fn step_speed(&mut self, delta: f64) -> Result<f64, String> {
+        let next = ControlsState::step_playback_rate(self.speed, delta);
+        self.set_speed(next)
+    }
+
+    pub fn apply_hold_outcome(
+        &mut self,
+        outcome: HoldKeyOutcome,
+        now_ms: u64,
+    ) -> Result<(), String> {
+        match outcome {
+            HoldKeyOutcome::None => Ok(()),
+            HoldKeyOutcome::TogglePlayPause => self.toggle_play_pause(now_ms),
+            HoldKeyOutcome::ApplyTemporarySpeed(rate) | HoldKeyOutcome::RestoreSpeed(rate) => {
+                self.set_speed(rate)?;
+                Ok(())
+            }
+        }
+    }
+
+    pub fn cycle_repeat_mode(&mut self) -> RepeatMode {
+        let next = self.queue.repeat_mode().cycle();
+        self.queue.set_repeat_mode(next);
+        self.settings.repeat_mode = next;
+        next
+    }
+
+    pub fn toggle_shuffle(&mut self) -> bool {
+        if self.queue.shuffle_mode() {
+            self.queue.disable_shuffle();
+        } else {
+            self.queue.enable_shuffle(true);
+        }
+        self.queue.shuffle_mode()
+    }
+
+    pub fn select_audio_track(&mut self, track_id: Option<i64>) -> Result<(), String> {
+        self.backend.set_audio_track(track_id)
+    }
+
+    pub fn select_subtitle_track(&mut self, track_id: Option<i64>) -> Result<(), String> {
+        self.backend.set_subtitle_track(track_id)
+    }
+
+    pub fn adjust_subtitle_delay_ms(&mut self, delta_ms: i64) -> Result<i64, String> {
+        self.subtitle_delay_ms = (self.subtitle_delay_ms + delta_ms).clamp(-60_000, 60_000);
+        self.backend
+            .set_subtitle_delay_secs(self.subtitle_delay_ms as f64 / 1000.0)?;
+        Ok(self.subtitle_delay_ms)
+    }
+
+    pub fn adjust_audio_delay_ms(&mut self, delta_ms: i64) -> Result<i64, String> {
+        self.audio_delay_ms = (self.audio_delay_ms + delta_ms).clamp(-60_000, 60_000);
+        self.backend
+            .set_audio_delay_secs(self.audio_delay_ms as f64 / 1000.0)?;
+        Ok(self.audio_delay_ms)
+    }
+
+    pub fn add_external_subtitle(&mut self, path: &Path) -> Result<(), String> {
+        self.backend.add_external_subtitle(path, true)?;
+        let name = path
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_else(|| path.display().to_string());
+        self.pending_notifications.push(AppNotification::Info {
+            message: format!("Subtitle loaded: {name}"),
+        });
+        Ok(())
+    }
+
+    pub fn set_aspect_ratio(&mut self, aspect: &str) -> Result<(), String> {
+        self.aspect_ratio = aspect.to_owned();
+        let mpv_val = if aspect == "auto" { "-1" } else { aspect };
+        self.backend.set_aspect_override(mpv_val)
+    }
+
+    /// Process an asynchronous backend event.
+    ///
+    /// **Generation fence (`PLAYBACK-STATE-001`)**: any event tagged with a generation
+    /// different from `self.active_generation` is dropped cleanly without mutating state.
+    pub fn on_backend_event(&mut self, event: BackendEvent, now_ms: u64) {
+        match event {
+            BackendEvent::StateChanged { generation, state } => {
+                if generation != self.active_generation {
+                    return;
+                }
+                self.state = state;
+                self.controls
+                    .set_playing(state == PlaybackState::Playing, now_ms);
+                self.try_apply_pending_resume();
+            }
+            BackendEvent::PositionChanged {
+                generation,
+                position_ms,
+            } => {
+                if generation != self.active_generation {
+                    return;
+                }
+                self.position_ms = if self.duration_ms > 0 {
+                    position_ms.clamp(0, self.duration_ms)
+                } else {
+                    position_ms.max(0)
+                };
+                if let Some(current) = self.queue.current_item() {
+                    let policy = self.progress_policy();
+                    self.progress.record_sample(
+                        &policy,
+                        &current.media.location,
+                        self.position_ms,
+                        self.duration_ms,
+                        now_ms,
+                        false,
+                    );
+                }
+            }
+            BackendEvent::DurationChanged {
+                generation,
+                duration_ms,
+            } => {
+                if generation != self.active_generation {
+                    return;
+                }
+                if (self.duration_ms - duration_ms).abs() > 50 || self.duration_ms == 0 {
+                    self.duration_ms = duration_ms.max(0);
+                }
+            }
+            BackendEvent::SeekableChanged {
+                generation,
+                seekable,
+            } => {
+                if generation != self.active_generation {
+                    return;
+                }
+                self.seekable = seekable;
+                self.try_apply_pending_resume();
+            }
+            BackendEvent::BufferingChanged {
+                generation,
+                buffering,
+                percent,
+            } => {
+                if generation != self.active_generation {
+                    return;
+                }
+                self.buffering = buffering;
+                self.buffering_percent = percent;
+            }
+            BackendEvent::VolumeChanged { volume, muted } => {
+                self.settings.volume = volume.round().clamp(0.0, 200.0) as i32;
+                self.settings.muted = muted;
+            }
+            BackendEvent::SpeedChanged { speed } => {
+                self.speed = speed;
+            }
+            BackendEvent::TracksChanged { generation, tracks } => {
+                if generation != self.active_generation {
+                    return;
+                }
+                self.tracks = tracks;
+                self.apply_preferred_subtitle_once();
+            }
+            BackendEvent::ChaptersChanged {
+                generation,
+                chapters,
+            } => {
+                if generation != self.active_generation {
+                    return;
+                }
+                self.chapters = sanitize_chapters(&chapters, self.duration_ms);
+            }
+            BackendEvent::MediaLoaded { generation } => {
+                if generation != self.active_generation {
+                    return;
+                }
+                self.last_error = None;
+                self.attach_discovered_subtitles();
+                self.try_apply_pending_resume();
+            }
+            BackendEvent::MediaEnded { generation } => {
+                if generation != self.active_generation {
+                    return;
+                }
+                self.flush_current_progress(now_ms);
+                match self.queue.handle_media_ended() {
+                    NavigationAction::RestartCurrent => {
+                        let _ = self.seek_absolute_ms(0);
+                        let _ = self.backend.play();
+                        self.state = PlaybackState::Playing;
+                    }
+                    NavigationAction::SelectIndex(_) => {
+                        let _ = self.open_current_queue_item(now_ms);
+                    }
+                    _ => {
+                        self.state = PlaybackState::Ended;
+                        self.controls.set_playing(false, now_ms);
+                    }
+                }
+            }
+            BackendEvent::MediaFailed {
+                generation,
+                message,
+            } => {
+                if generation != self.active_generation {
+                    return;
+                }
+                self.state = PlaybackState::Error;
+                self.controls.set_playing(false, now_ms);
+                self.last_error = Some(message.clone());
+                self.pending_notifications
+                    .push(AppNotification::Error { message });
+            }
+        }
+    }
+
+    /// Flush dirty progress snapshot to SQLite (call on pause, switch, and app exit).
+    pub fn flush_progress_to_disk(&mut self) {
+        if !self.progress.is_dirty() {
+            return;
+        }
+        if let Some(ref db) = self.db {
+            if let Err(err) = db.replace_playback_progress(&self.progress.snapshot()) {
+                warn!(error = %err, "failed to flush playback progress to SQLite");
+            } else {
+                self.progress.mark_clean();
+            }
+        }
+    }
+
+    fn flush_current_progress(&mut self, now_ms: u64) {
+        if let Some(current) = self.queue.current_item() {
+            let policy = self.progress_policy();
+            self.progress.record_sample(
+                &policy,
+                &current.media.location,
+                self.position_ms,
+                self.duration_ms,
+                now_ms,
+                true,
+            );
+        }
+        self.flush_progress_to_disk();
+    }
+
+    fn progress_policy(&self) -> ProgressPolicy {
+        ProgressPolicy {
+            persist_enabled: self.settings.persist_playback_position,
+            ..ProgressPolicy::default()
+        }
+    }
+
+    fn open_current_queue_item(&mut self, now_ms: u64) -> Result<(), String> {
+        let Some(current) = self.queue.current_item().cloned() else {
+            return Err("no active queue item".to_owned());
+        };
+        self.position_ms = 0;
+        self.duration_ms = current.media.duration_ms.unwrap_or(0);
+        self.seekable = false;
+        self.tracks.clear();
+        self.chapters.clear();
+        self.last_error = None;
+        self.preferred_sub_applied = false;
+        self.pending_resume_ms = None;
+        self.controls.is_audio_only = current.media.media_kind == MediaKind::Music;
+
+        let gen_id = self.backend.open(&current.media.location, false)?;
+        self.active_generation = gen_id;
+        self.state = PlaybackState::Opening;
+        self.controls.on_user_interaction(now_ms);
+
+        // Resume rule (`PLAYBACK-RESUME-001`)
+        if self.settings.persist_playback_position {
+            let saved_ms = self.progress.get_position_ms(&current.media.location);
+            if saved_ms > 0 {
+                if self.settings.auto_resume_playback {
+                    self.pending_resume_ms = Some(saved_ms);
+                } else {
+                    self.pending_notifications
+                        .push(AppNotification::ResumeAvailable {
+                            location: current.media.location.clone(),
+                            position_ms: saved_ms,
+                        });
+                }
+            }
+        }
+
+        // Record recent entry if enabled (`QUEUE-ORIGIN-001`)
+        if self.settings.show_recent
+            && let Some(ref db) = self.db
+        {
+            let entry = if let Some(origin) = &current.origin {
+                RecentEntry {
+                    id: origin.entry_id(),
+                    kind: origin.kind,
+                    source_id: origin.source_id.clone(),
+                    title: origin.title.clone(),
+                    subtitle: origin.subtitle.clone(),
+                    last_played_unix_ms: now_unix_ms(),
+                    media_record: None,
+                }
+            } else {
+                RecentEntry {
+                    id: QueueOrigin::entry_id_for(RecentKind::SingleMedia, &current.media.location),
+                    kind: RecentKind::SingleMedia,
+                    source_id: current.media.location.clone(),
+                    title: current.media.title.clone(),
+                    subtitle: current.media.subtitle_caption.clone(),
+                    last_played_unix_ms: now_unix_ms(),
+                    media_record: None,
+                }
+            };
+            if let Err(err) = db.upsert_recent_entry(&entry, None, MAX_RECENT_ENTRIES) {
+                warn!(error = %err, "failed to record recent entry");
+            }
+        }
+
+        Ok(())
+    }
+
+    fn try_apply_pending_resume(&mut self) {
+        let Some(pos) = self.pending_resume_ms else {
+            return;
+        };
+        if self.seekable && !matches!(self.state, PlaybackState::Idle | PlaybackState::Opening) {
+            self.pending_resume_ms = None;
+            let _ = self.seek_absolute_ms(pos);
+        }
+    }
+
+    fn attach_discovered_subtitles(&mut self) {
+        let Some(current) = self.queue.current_item() else {
+            return;
+        };
+        if is_non_file_uri(&current.media.location) {
+            return;
+        }
+        let subs: Vec<PathBuf> = discover_sibling_subtitles(Path::new(&current.media.location));
+        for sub in subs {
+            let _ = self.backend.add_external_subtitle(&sub, false);
+        }
+    }
+
+    fn apply_preferred_subtitle_once(&mut self) {
+        if self.preferred_sub_applied
+            || self.settings.preferred_subtitle_languages.trim().is_empty()
+        {
+            return;
+        }
+        let subs: Vec<MediaTrack> = self
+            .tracks
+            .iter()
+            .filter(|t| t.kind == TrackKind::Subtitle)
+            .cloned()
+            .collect();
+        if subs.is_empty() {
+            return;
+        }
+        self.preferred_sub_applied = true;
+        if let Some(idx) =
+            find_preferred_subtitle_index(&subs, &self.settings.preferred_subtitle_languages)
+        {
+            let _ = self.backend.set_subtitle_track(Some(subs[idx].id));
+        }
+    }
+}
+
+/// Deterministic mock backend for testing state transitions, generation fencing,
+/// resume rules, and error recovery without requiring a media DLL.
+#[derive(Debug, Default)]
+pub struct MockBackend {
+    pub generation: u64,
+    pub opened: Vec<String>,
+    pub seeks: Vec<i64>,
+    pub selected_sub: Option<i64>,
+    pub selected_audio: Option<i64>,
+    pub external_subs: Vec<PathBuf>,
+    pub volume: f64,
+    pub muted: bool,
+    pub speed: f64,
+    pub paused: bool,
+    pub stopped_count: usize,
+}
+
+impl PlaybackBackend for MockBackend {
+    fn open(&mut self, location: &str, start_paused: bool) -> Result<SessionGeneration, String> {
+        self.generation += 1;
+        self.opened.push(location.to_owned());
+        self.paused = start_paused;
+        Ok(SessionGeneration(self.generation))
+    }
+    fn play(&mut self) -> Result<(), String> {
+        self.paused = false;
+        Ok(())
+    }
+    fn pause(&mut self) -> Result<(), String> {
+        self.paused = true;
+        Ok(())
+    }
+    fn stop(&mut self) -> Result<(), String> {
+        self.stopped_count += 1;
+        Ok(())
+    }
+    fn seek_absolute_ms(&mut self, position_ms: i64) -> Result<(), String> {
+        self.seeks.push(position_ms);
+        Ok(())
+    }
+    fn frame_step_forward(&mut self) -> Result<(), String> {
+        Ok(())
+    }
+    fn frame_step_backward(&mut self) -> Result<(), String> {
+        Ok(())
+    }
+    fn set_volume(&mut self, volume: f64) -> Result<(), String> {
+        self.volume = volume;
+        Ok(())
+    }
+    fn set_muted(&mut self, muted: bool) -> Result<(), String> {
+        self.muted = muted;
+        Ok(())
+    }
+    fn set_speed(&mut self, speed: f64) -> Result<(), String> {
+        self.speed = speed;
+        Ok(())
+    }
+    fn set_audio_track(&mut self, track_id: Option<i64>) -> Result<(), String> {
+        self.selected_audio = track_id;
+        Ok(())
+    }
+    fn set_subtitle_track(&mut self, track_id: Option<i64>) -> Result<(), String> {
+        self.selected_sub = track_id;
+        Ok(())
+    }
+    fn set_subtitle_delay_secs(&mut self, _delay_secs: f64) -> Result<(), String> {
+        Ok(())
+    }
+    fn set_audio_delay_secs(&mut self, _delay_secs: f64) -> Result<(), String> {
+        Ok(())
+    }
+    fn add_external_subtitle(&mut self, path: &Path, _select: bool) -> Result<(), String> {
+        self.external_subs.push(path.to_path_buf());
+        Ok(())
+    }
+    fn set_aspect_override(&mut self, _aspect: &str) -> Result<(), String> {
+        Ok(())
+    }
+    fn screenshot_to_file(
+        &mut self,
+        _output_path: &Path,
+        _include_subtitles: bool,
+    ) -> Result<(), String> {
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use tempfile::tempdir;
+
+    use super::*;
+
+    #[test]
+    fn stale_generation_events_cannot_contaminate_new_session() {
+        let mut ctrl = PlayerController::new(MockBackend::default(), None, AppSettings::default());
+        ctrl.open_locations(vec!["first.mkv".to_owned()], 0, None, 1_000)
+            .unwrap();
+        let gen1 = SessionGeneration(1);
+
+        ctrl.open_locations(vec!["second.mkv".to_owned()], 0, None, 2_000)
+            .unwrap();
+        let gen2 = SessionGeneration(2);
+
+        // Stale error & position from gen1 must be completely ignored
+        ctrl.on_backend_event(
+            BackendEvent::MediaFailed {
+                generation: gen1,
+                message: "stale failure".to_owned(),
+            },
+            2_100,
+        );
+        ctrl.on_backend_event(
+            BackendEvent::PositionChanged {
+                generation: gen1,
+                position_ms: 99_000,
+            },
+            2_100,
+        );
+        assert_eq!(ctrl.snapshot().state, PlaybackState::Opening);
+        assert_eq!(ctrl.snapshot().position_ms, 0);
+        assert!(ctrl.drain_notifications().is_empty());
+
+        // Active gen2 events apply normally
+        ctrl.on_backend_event(
+            BackendEvent::DurationChanged {
+                generation: gen2,
+                duration_ms: 180_000,
+            },
+            2_200,
+        );
+        ctrl.on_backend_event(
+            BackendEvent::StateChanged {
+                generation: gen2,
+                state: PlaybackState::Playing,
+            },
+            2_200,
+        );
+        assert_eq!(ctrl.snapshot().state, PlaybackState::Playing);
+        assert_eq!(ctrl.snapshot().duration_ms, 180_000);
+    }
+
+    #[test]
+    fn resume_persists_to_sqlite_and_auto_resumes_on_reopen() {
+        let dir = tempdir().unwrap();
+        let db = CineveilDb::open_in_folder(dir.path()).unwrap();
+        let settings = AppSettings {
+            auto_resume_playback: true,
+            ..AppSettings::default()
+        };
+
+        {
+            let mut ctrl =
+                PlayerController::new(MockBackend::default(), Some(db.clone()), settings.clone());
+            ctrl.open_locations(vec![r"C:\Films\Dune.mkv".to_owned()], 0, None, 1_000)
+                .unwrap();
+            let g = SessionGeneration(1);
+            ctrl.on_backend_event(
+                BackendEvent::DurationChanged {
+                    generation: g,
+                    duration_ms: 600_000,
+                },
+                1_100,
+            );
+            ctrl.on_backend_event(
+                BackendEvent::StateChanged {
+                    generation: g,
+                    state: PlaybackState::Playing,
+                },
+                1_100,
+            );
+            ctrl.on_backend_event(
+                BackendEvent::PositionChanged {
+                    generation: g,
+                    position_ms: 125_000,
+                },
+                5_000,
+            );
+            ctrl.pause(5_500).unwrap(); // flushes to SQLite!
+        }
+
+        // Reopen in brand new controller -> auto-resumes once seekable & playing!
+        let mut ctrl2 = PlayerController::new(MockBackend::default(), Some(db), settings);
+        ctrl2
+            .open_locations(vec![r"C:\Films\Dune.mkv".to_owned()], 0, None, 10_000)
+            .unwrap();
+        let g = SessionGeneration(1);
+        ctrl2.on_backend_event(
+            BackendEvent::SeekableChanged {
+                generation: g,
+                seekable: true,
+            },
+            10_100,
+        );
+        ctrl2.on_backend_event(
+            BackendEvent::StateChanged {
+                generation: g,
+                state: PlaybackState::Playing,
+            },
+            10_200,
+        );
+        assert_eq!(ctrl2.backend().seeks, vec![125_000]);
+    }
+
+    #[test]
+    fn preferred_subtitle_and_eof_list_repeat_work_end_to_end() {
+        let settings = AppSettings {
+            preferred_subtitle_languages: "zh,en".to_owned(),
+            repeat_mode: RepeatMode::List,
+            ..AppSettings::default()
+        };
+
+        let mut ctrl = PlayerController::new(MockBackend::default(), None, settings);
+        ctrl.open_locations(vec!["a.mkv".to_owned(), "b.mkv".to_owned()], 0, None, 1_000)
+            .unwrap();
+        let g1 = SessionGeneration(1);
+
+        ctrl.on_backend_event(
+            BackendEvent::TracksChanged {
+                generation: g1,
+                tracks: vec![
+                    MediaTrack {
+                        id: 1,
+                        kind: TrackKind::Subtitle,
+                        title: "English".to_owned(),
+                        language: "en".to_owned(),
+                        codec: "srt".to_owned(),
+                        selected: false,
+                        external: false,
+                        default_track: false,
+                    },
+                    MediaTrack {
+                        id: 2,
+                        kind: TrackKind::Subtitle,
+                        title: "Chinese".to_owned(),
+                        language: "zh".to_owned(),
+                        codec: "ass".to_owned(),
+                        selected: false,
+                        external: false,
+                        default_track: false,
+                    },
+                ],
+            },
+            1_100,
+        );
+        assert_eq!(ctrl.backend().selected_sub, Some(2));
+
+        // EOF on track 0 advances to track 1; EOF on track 1 wraps to track 0
+        ctrl.on_backend_event(BackendEvent::MediaEnded { generation: g1 }, 2_000);
+        assert_eq!(ctrl.snapshot().current_index, Some(1));
+        ctrl.on_backend_event(
+            BackendEvent::MediaEnded {
+                generation: SessionGeneration(2),
+            },
+            3_000,
+        );
+        assert_eq!(ctrl.snapshot().current_index, Some(0));
+    }
+}
