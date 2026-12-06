@@ -12,7 +12,27 @@
 | **Stage 3** | Independent Cinematic UI & Interaction | **Completed** | `a794085` | Zero-dependency embedded HTML/CSS/JS cinema HUD (`cineveil://`), original Cineveil SVG identity, live 4K 175% DPI visual verification across 8 states (0 dropped frames); caught & fixed telemetry modal IPC recursion and 6 visual polish defects |
 | **Stage 4** | Windows-First Daily Playback Workflows | **Completed** | `cc7fc1c` | Bounded on-disk LRU `ThumbnailCache` (`64 MiB` / `256` files) with lazy `libmpv` JPEG capture & `/thumb/<key>.jpg` protocol, single-file neighbor auto-enqueue, original 48×48 Cineveil window icon, incremental library pagination, recent duration badges, Win32/desktop/thumbnail unit tests (47/47 passing), `docs/FEATURE_MATRIX.md` |
 | **Stage 5** | Performance Optimization & Adversarial Audit | **Completed** | `cb49493` | Reproducible `scripts/bench_cineveil.ps1` & `stage5_stress`; fixed `ControlFlow` timer starvation, event-driven `ControlFlow::Wait` + zero-IPC hidden HUD + lean WebView2 (`wv_cpu_delta` `46.8ms -> 0.0ms`, WS `-24.6 to -51.5 MB`, 4K first frame `487.8ms` median); passed 50x seek storm, 20x codec/corrupt cycle, 474-char `\\?\` long path, corrupt subs, XSS/offline static guards (49/49 tests); `docs/PERFORMANCE_REPORT.md` |
-| **Stage 6** | Verified Windows x64 Portable Release | **Completed** (pending commit) | *(next)* | Release GUI binary (`windows_subsystem = "windows"`, `5.16 MiB`), `scripts/package_portable.ps1` -> `Cineveil-0.1.0-windows-x64-portable.zip` (`47.96 MiB`) + `SHA256SUMS.txt`, verified clean-env isolated launch (`exit=0`, `vo=gpu-next`, `d3d11va`, `dropped=0`, `overlay_hidden=true`, isolated `data/{cineveil.db,settings.json,webview2,thumbs}`), English `README.md`, `THIRD_PARTY_NOTICES.md`, `docs/{USER_GUIDE,BUILD_AND_REPRODUCE}.md`, 3 real synthetic-media screenshots in `docs/screenshots/`, `.github/workflows/ci.yml` |
+| **Stage 6** | Verified Windows x64 Portable Release | **Completed** | `248fcf7` | Release GUI binary (`windows_subsystem = "windows"`, `5.16 MiB`), `scripts/package_portable.ps1` -> `Cineveil-0.1.0-windows-x64-portable.zip` (`47.96 MiB`) + `SHA256SUMS.txt`, verified clean-env isolated launch (`exit=0`, `vo=gpu-next`, `d3d11va`, `dropped=0`, `overlay_hidden=true`, isolated `data/{cineveil.db,settings.json,webview2,thumbs}`), English `README.md`, `THIRD_PARTY_NOTICES.md`, `docs/{USER_GUIDE,BUILD_AND_REPRODUCE}.md`, 3 real synthetic-media screenshots in `docs/screenshots/`, `.github/workflows/ci.yml` |
+| **Stage 7** | Baseline Re-Verification & Product Audit | **Completed** | *(pending commit)* | Fresh re-verification of `248fcf7` (`fmt`/`clippy`/49 tests PASS, 4K first-frame median `493.53 ms`, hidden-HUD WS `526.23 MB`, `wv_cpu=0.0 ms`); preserved `v0.1.0` portable binary for Stage 11 A/B; captured 14 live `PrintWindow` audit views covering Home, Library, Playlists, Settings, all 5 popovers, mini bar, PiP `500×290`, and corrupt error card; published `docs/refinement/UI_INVENTORY.md` & `docs/refinement/DEFECTS_AND_ACCEPTANCE.md` (9 P0, 6 P1, 4 P2) |
+| **Stage 8** | Unified Visual System & Component Refinement | **Pending** | — | Next up: 2–3 rendered material options comparison, unified tokens, zero native `<select>`/`<input type="range">`, anchored popovers, redesigned Home/Settings/Queue/Modals |
+| **Stage 9** | iOS-Inspired Motion & Playback Feel | **Pending** | — | Interruptible calibrated motion, smooth delayed `SW_HIDE`, hover-over-chrome blocker, dirty-checked rendering, live scrubber & cancel |
+| **Stage 10** | Second-Pass Screenbox Parity Audit | **Pending** | — | Deep source audit of `Screenbox@872c85e1` -> `docs/refinement/UPSTREAM_PARITY.md`, close high-value gaps + tests, GPL-3.0 compliance check |
+| **Stage 11** | Full Visual Review, A/B Perf & Hardening | **Pending** | — | >=2 visual review loops, adversarial edge cases, interleaved v0.1.0 vs v0.2.0 A/B benchmark, security/FFI review |
+| **Stage 12** | Release Candidate & Repo Productization | **Pending** | — | `v0.2.0` bump, `CHANGELOG.md`, productized README & screenshots, clean-env portable ZIP + `SHA256SUMS.txt` |
+| **Stage 13** | GitHub Publish, CI & Official v0.2.0 Release | **Pending** | — | Verify `gh` identity, create public `cineveil` repo, push, green CI, publish `v0.2.0` Release & verify remote hashes |
+
+## Stage 7 Verification Ledger
+
+- **Fresh Baseline (`main@248fcf7`, preserved untouched for Stage 11 A/B)**:
+  - `cargo fmt --all -- --check`: PASS
+  - `cargo clippy --workspace --all-targets -- -D warnings`: PASS (0 warnings)
+  - `cargo test --workspace`: PASS (49/49)
+  - `cineveil.exe`: `5,412,352` bytes (`5.16 MiB`); `Cineveil-0.1.0-windows-x64-portable.zip`: `50,293,117` bytes (`47.96 MiB`).
+  - Fresh 5-round 4K HEVC 10-bit benchmark: init median `278.82 ms` (`p95 402.50 ms`), first frame median `493.53 ms` (`p95 636.42 ms`), playing hidden-HUD total WS `526.23 MB` (`wv_cpu=0.0 ms`, `dropped=0`).
+- **Live Audit Evidence & Deliverables**:
+  - 14 live `PrintWindow` + `libmpv` composited screenshots inspected in scratch (`stage7-v010-audit/`), alongside `cinematic-reference.png`, Screenbox `872c85e1` screenshots/code, Apple HIG, and IINA patterns.
+  - Full control-by-control inventory: [docs/refinement/UI_INVENTORY.md](refinement/UI_INVENTORY.md).
+  - Prioritized defect register (9 P0, 6 P1, 4 P2) & Stage 8–13 acceptance gates: [docs/refinement/DEFECTS_AND_ACCEPTANCE.md](refinement/DEFECTS_AND_ACCEPTANCE.md).
 
 ## Stage 6 Verification Ledger
 
