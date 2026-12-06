@@ -4,18 +4,19 @@ use std::ffi::OsStr;
 use std::os::windows::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 
-use windows_sys::Win32::Foundation::HWND;
+use windows_sys::Win32::Foundation::{ERROR_FILE_NOT_FOUND, HWND};
 use windows_sys::Win32::System::Com::CoTaskMemFree;
 use windows_sys::Win32::System::Registry::{
-    HKEY, HKEY_CURRENT_USER, KEY_WRITE, REG_OPTION_NON_VOLATILE, REG_SZ, RegCloseKey,
-    RegCreateKeyExW, RegSetValueExW,
+    HKEY, HKEY_CURRENT_USER, KEY_READ, KEY_SET_VALUE, KEY_WRITE, REG_OPTION_NON_VOLATILE, REG_SZ,
+    RegCloseKey, RegCreateKeyExW, RegDeleteTreeW, RegDeleteValueW, RegOpenKeyExW, RegSetValueExW,
 };
 use windows_sys::Win32::UI::Controls::Dialogs::{
     GetOpenFileNameW, OFN_ALLOWMULTISELECT, OFN_EXPLORER, OFN_FILEMUSTEXIST, OFN_NOCHANGEDIR,
     OPENFILENAMEW,
 };
 use windows_sys::Win32::UI::Shell::{
-    BIF_NEWDIALOGSTYLE, BIF_RETURNONLYFSDIRS, BROWSEINFOW, SHBrowseForFolderW, SHGetPathFromIDListW,
+    BIF_NEWDIALOGSTYLE, BIF_RETURNONLYFSDIRS, BROWSEINFOW, ILCreateFromPathW, ILFree,
+    SHBrowseForFolderW, SHGetPathFromIDListW, SHOpenFolderAndSelectItems,
 };
 
 fn wide_null(s: &str) -> Vec<u16> {
@@ -153,36 +154,118 @@ pub fn pick_folder(owner_hwnd: isize, title: &str) -> Option<PathBuf> {
     }
 }
 
+const PROG_ID: &str = "Cineveil.MediaFile";
+
+const ASSOCIATED_EXTENSIONS: &[&str] = &[
+    ".mp4", ".mkv", ".webm", ".mov", ".avi", ".m4v", ".wmv", ".ts", ".m2ts", ".flv", ".mp3",
+    ".flac", ".wav", ".m4a", ".opus", ".ogg", ".m3u8", ".m3u",
+];
+
 /// Register per-user Windows file associations (`HKCU\Software\Classes`) so Cineveil appears
 /// in Windows Explorer's "Open with" menu without requiring administrator privileges.
 pub fn register_user_file_associations(exe_path: &Path) -> Result<usize, String> {
     let exe_str = exe_path.to_string_lossy();
     let command = format!("\"{exe_str}\" \"%1\"");
-    let prog_id = "Cineveil.MediaFile";
 
     set_hkcu_default_sz(
-        &format!("Software\\Classes\\{prog_id}"),
+        &format!("Software\\Classes\\{PROG_ID}"),
         "Cineveil Media File",
     )?;
     set_hkcu_default_sz(
-        &format!("Software\\Classes\\{prog_id}\\shell\\open\\command"),
+        &format!("Software\\Classes\\{PROG_ID}\\shell\\open\\command"),
         &command,
     )?;
 
-    const EXTS: &[&str] = &[
-        ".mp4", ".mkv", ".webm", ".mov", ".avi", ".m4v", ".wmv", ".ts", ".m2ts", ".flv", ".mp3",
-        ".flac", ".wav", ".m4a", ".opus", ".ogg", ".m3u8", ".m3u",
-    ];
-
-    for ext in EXTS {
+    for ext in ASSOCIATED_EXTENSIONS {
         set_hkcu_named_sz(
             &format!("Software\\Classes\\{ext}\\OpenWithProgids"),
-            prog_id,
+            PROG_ID,
             "",
         )?;
     }
 
-    Ok(EXTS.len())
+    Ok(ASSOCIATED_EXTENSIONS.len())
+}
+
+/// Check whether Cineveil's per-user `HKCU` ProgID is currently registered.
+#[must_use]
+pub fn are_user_file_associations_registered() -> bool {
+    let subkey_w = wide_null(&format!(
+        "Software\\Classes\\{PROG_ID}\\shell\\open\\command"
+    ));
+    let mut hkey: HKEY = std::ptr::null_mut();
+    // SAFETY: Read-only probe of HKCU subkey existence.
+    let rc = unsafe { RegOpenKeyExW(HKEY_CURRENT_USER, subkey_w.as_ptr(), 0, KEY_READ, &mut hkey) };
+    if rc == 0 {
+        // SAFETY: Valid key handle opened above.
+        unsafe {
+            let _ = RegCloseKey(hkey);
+        }
+        true
+    } else {
+        false
+    }
+}
+
+/// Reversibly remove Cineveil's per-user `HKCU` file associations (`OpenWithProgids` & ProgID).
+pub fn unregister_user_file_associations() -> Result<usize, String> {
+    let prog_subkey = wide_null(&format!("Software\\Classes\\{PROG_ID}"));
+    // SAFETY: Removes strictly Cineveil's own ProgID subtree under HKCU\Software\Classes.
+    let rc = unsafe { RegDeleteTreeW(HKEY_CURRENT_USER, prog_subkey.as_ptr()) };
+    if rc != 0 && rc != ERROR_FILE_NOT_FOUND {
+        return Err(format!("RegDeleteTreeW({PROG_ID}) failed with code {rc}"));
+    }
+
+    let val_w = wide_null(PROG_ID);
+    let mut cleaned = 0usize;
+    for ext in ASSOCIATED_EXTENSIONS {
+        let subkey = wide_null(&format!("Software\\Classes\\{ext}\\OpenWithProgids"));
+        let mut hkey: HKEY = std::ptr::null_mut();
+        // SAFETY: Opens HKCU OpenWithProgids to remove strictly the `Cineveil.MediaFile` value.
+        let open_rc = unsafe {
+            RegOpenKeyExW(
+                HKEY_CURRENT_USER,
+                subkey.as_ptr(),
+                0,
+                KEY_SET_VALUE,
+                &mut hkey,
+            )
+        };
+        if open_rc == 0 {
+            // SAFETY: Valid key handle and NUL-terminated value name.
+            let del_rc = unsafe { RegDeleteValueW(hkey, val_w.as_ptr()) };
+            unsafe {
+                let _ = RegCloseKey(hkey);
+            }
+            if del_rc == 0 {
+                cleaned += 1;
+            }
+        }
+    }
+    Ok(cleaned)
+}
+
+/// Reveal and select a local file or folder in Windows Explorer using native Shell APIs (zero `Command::new`).
+pub fn reveal_in_explorer(path: &Path) -> Result<(), String> {
+    if !path.exists() {
+        return Err("File no longer exists on disk".to_owned());
+    }
+    let path_w = wide_null(&path.to_string_lossy());
+    // SAFETY: Creates PIDL from valid UTF-16 path, invokes Shell reveal, and frees PIDL immediately.
+    unsafe {
+        let pidl = ILCreateFromPathW(path_w.as_ptr());
+        if pidl.is_null() {
+            return Err("Unable to resolve Windows Shell path".to_owned());
+        }
+        let hr = SHOpenFolderAndSelectItems(pidl, 0, std::ptr::null(), 0);
+        ILFree(pidl.cast());
+        if hr < 0 {
+            return Err(format!(
+                "Windows Explorer reveal failed (HRESULT 0x{hr:08X})"
+            ));
+        }
+    }
+    Ok(())
 }
 
 fn set_hkcu_default_sz(subkey: &str, value: &str) -> Result<(), String> {

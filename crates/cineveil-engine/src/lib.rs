@@ -278,7 +278,7 @@ impl MpvEngine {
             let _ = ctx.set_option_string("tone-mapping", "bt.2390");
             let _ = ctx.set_option_string("sub-auto", "no"); // Cineveil owns subtitle discovery
             let _ = ctx.set_option_string("sub-font", "Segoe UI");
-            let _ = ctx.set_option_string("sub-margin-y", "56");
+            let _ = ctx.set_option_string("sub-margin-y", "68");
         } else {
             // Headless probe mode: still decode frames so hwdec / codec / track / seek paths are exercised.
             let _ = ctx.set_option_string("hwdec", &config.hwdec);
@@ -654,6 +654,11 @@ impl MpvEngine {
         Ok(())
     }
 
+    pub fn set_hwdec(&self, hwdec: &str) -> Result<(), EngineError> {
+        self.ctx.set_property_string("hwdec", hwdec)?;
+        Ok(())
+    }
+
     pub fn screenshot_to_file(
         &self,
         output_path: &Path,
@@ -924,6 +929,9 @@ impl PlaybackBackend for MpvEngine {
     }
     fn set_aspect_override(&mut self, aspect: &str) -> Result<(), String> {
         MpvEngine::set_aspect_override(self, aspect).map_err(|e| e.to_string())
+    }
+    fn set_hwdec(&mut self, hwdec: &str) -> Result<(), String> {
+        MpvEngine::set_hwdec(self, hwdec).map_err(|e| e.to_string())
     }
     fn screenshot_to_file(
         &mut self,

@@ -42,6 +42,9 @@ pub trait PlaybackBackend {
     fn set_audio_delay_secs(&mut self, delay_secs: f64) -> Result<(), String>;
     fn add_external_subtitle(&mut self, path: &Path, select: bool) -> Result<(), String>;
     fn set_aspect_override(&mut self, aspect: &str) -> Result<(), String>;
+    fn set_hwdec(&mut self, _hwdec: &str) -> Result<(), String> {
+        Ok(())
+    }
     fn screenshot_to_file(
         &mut self,
         output_path: &Path,
@@ -231,10 +234,14 @@ impl<B: PlaybackBackend> PlayerController<B> {
 
     pub fn update_settings(&mut self, mut next: AppSettings) {
         next.sanitize();
+        let hwdec_changed = next.hwdec_mode != self.settings.hwdec_mode;
         self.queue.set_repeat_mode(next.repeat_mode);
         self.controls.hide_delay_ms = next.controls_hide_delay_secs * 1000;
         let _ = self.backend.set_volume(f64::from(next.volume));
         let _ = self.backend.set_muted(next.muted);
+        if hwdec_changed {
+            let _ = self.backend.set_hwdec(next.hwdec_mode.as_mpv_value());
+        }
         self.settings = next;
     }
 
@@ -383,6 +390,22 @@ impl<B: PlaybackBackend> PlayerController<B> {
                 let _ = self.stop(now_ms);
             }
         }
+    }
+
+    pub fn move_queue_item(&mut self, from_index: usize, to_index: usize) -> bool {
+        self.queue.move_item(from_index, to_index)
+    }
+
+    /// Flush progress, stop active playback, and empty the entire play queue (`DEF-P0-05`).
+    pub fn clear_queue(&mut self, now_ms: u64) -> Result<(), String> {
+        let res = self.stop(now_ms);
+        self.queue.clear();
+        res
+    }
+
+    /// Retry opening the currently selected queue item (e.g., from error card).
+    pub fn retry_current(&mut self, now_ms: u64) -> Result<(), String> {
+        self.open_current_queue_item(now_ms)
     }
 
     pub fn enqueue_locations(&mut self, locations: Vec<String>, origin: Option<QueueOrigin>) {
@@ -587,11 +610,29 @@ impl<B: PlaybackBackend> PlayerController<B> {
         Ok(self.subtitle_delay_ms)
     }
 
+    pub fn reset_subtitle_delay(&mut self) -> Result<(), String> {
+        self.subtitle_delay_ms = 0;
+        self.backend.set_subtitle_delay_secs(0.0)
+    }
+
     pub fn adjust_audio_delay_ms(&mut self, delta_ms: i64) -> Result<i64, String> {
         self.audio_delay_ms = (self.audio_delay_ms + delta_ms).clamp(-60_000, 60_000);
         self.backend
             .set_audio_delay_secs(self.audio_delay_ms as f64 / 1000.0)?;
         Ok(self.audio_delay_ms)
+    }
+
+    pub fn reset_audio_delay(&mut self) -> Result<(), String> {
+        self.audio_delay_ms = 0;
+        self.backend.set_audio_delay_secs(0.0)
+    }
+
+    pub fn jump_to_chapter(&mut self, chapter_index: usize) -> Result<Option<i64>, String> {
+        let Some(ch) = self.chapters.get(chapter_index).cloned() else {
+            return Ok(None);
+        };
+        let pos = self.seek_absolute_ms(ch.start_ms)?;
+        Ok(Some(pos))
     }
 
     pub fn add_external_subtitle(&mut self, path: &Path) -> Result<(), String> {
@@ -685,6 +726,9 @@ impl<B: PlaybackBackend> PlayerController<B> {
                             subtitle: current.media.subtitle_caption.clone(),
                             last_played_unix_ms: now_unix_ms(),
                             media_record: Some(rec),
+                            resume_position_ms: self
+                                .progress
+                                .get_position_ms(&current.media.location),
                         };
                         let _ = db.upsert_recent_entry(&entry, None, MAX_RECENT_ENTRIES);
                     }
@@ -826,6 +870,10 @@ impl<B: PlaybackBackend> PlayerController<B> {
         self.last_error = None;
         self.preferred_sub_applied = false;
         self.pending_resume_ms = None;
+        self.subtitle_delay_ms = 0;
+        self.audio_delay_ms = 0;
+        let _ = self.backend.set_subtitle_delay_secs(0.0);
+        let _ = self.backend.set_audio_delay_secs(0.0);
         self.controls.is_audio_only = current.media.media_kind == MediaKind::Music;
 
         let gen_id = self.backend.open(&current.media.location, false)?;
@@ -862,6 +910,7 @@ impl<B: PlaybackBackend> PlayerController<B> {
                     subtitle: origin.subtitle.clone(),
                     last_played_unix_ms: now_unix_ms(),
                     media_record: None,
+                    resume_position_ms: 0,
                 }
             } else {
                 RecentEntry {
@@ -872,6 +921,7 @@ impl<B: PlaybackBackend> PlayerController<B> {
                     subtitle: current.media.subtitle_caption.clone(),
                     last_played_unix_ms: now_unix_ms(),
                     media_record: None,
+                    resume_position_ms: self.progress.get_position_ms(&current.media.location),
                 }
             };
             if let Err(err) = db.upsert_recent_entry(&entry, None, MAX_RECENT_ENTRIES) {
@@ -1187,5 +1237,63 @@ mod tests {
             3_000,
         );
         assert_eq!(ctrl.snapshot().current_index, Some(0));
+    }
+
+    #[test]
+    fn clear_queue_move_item_delay_reset_and_chapter_jump_work() {
+        let mut ctrl = PlayerController::new(MockBackend::default(), None, AppSettings::default());
+        ctrl.open_locations(
+            vec!["a.mkv".to_owned(), "b.mkv".to_owned(), "c.mkv".to_owned()],
+            0,
+            None,
+            1_000,
+        )
+        .unwrap();
+        assert_eq!(ctrl.queue().len(), 3);
+        assert!(ctrl.move_queue_item(2, 0));
+        assert_eq!(ctrl.queue().items()[0].media.location, "c.mkv");
+        assert_eq!(ctrl.snapshot().current_index, Some(1));
+
+        let g = SessionGeneration(1);
+        ctrl.on_backend_event(
+            BackendEvent::DurationChanged {
+                generation: g,
+                duration_ms: 120_000,
+            },
+            1_050,
+        );
+        ctrl.on_backend_event(
+            BackendEvent::ChaptersChanged {
+                generation: g,
+                chapters: vec![
+                    RawChapter {
+                        start_ms: 0,
+                        duration_ms: 0,
+                        title: "Intro".to_owned(),
+                    },
+                    RawChapter {
+                        start_ms: 45_000,
+                        duration_ms: 0,
+                        title: "Act II".to_owned(),
+                    },
+                ],
+            },
+            1_100,
+        );
+        assert_eq!(ctrl.jump_to_chapter(1).unwrap(), Some(45_000));
+        assert_eq!(ctrl.snapshot().position_ms, 45_000);
+
+        ctrl.adjust_subtitle_delay_ms(300).unwrap();
+        ctrl.adjust_audio_delay_ms(-150).unwrap();
+        assert_eq!(ctrl.snapshot().subtitle_delay_ms, 300);
+        assert_eq!(ctrl.snapshot().audio_delay_ms, -150);
+        ctrl.reset_subtitle_delay().unwrap();
+        ctrl.reset_audio_delay().unwrap();
+        assert_eq!(ctrl.snapshot().subtitle_delay_ms, 0);
+        assert_eq!(ctrl.snapshot().audio_delay_ms, 0);
+
+        ctrl.clear_queue(2_000).unwrap();
+        assert!(ctrl.queue().is_empty());
+        assert_eq!(ctrl.snapshot().state, PlaybackState::Idle);
     }
 }

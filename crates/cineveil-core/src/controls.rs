@@ -21,6 +21,7 @@ pub struct ControlsState {
     pub is_scrubbing: bool,
     pub is_panel_or_popup_open: bool,
     pub is_slider_focused: bool,
+    pub is_pointer_over_controls: bool,
     last_activity_ms: u64,
     pointer_override_until_ms: u64,
     // Press-and-hold 2x state
@@ -44,6 +45,7 @@ impl Default for ControlsState {
             is_scrubbing: false,
             is_panel_or_popup_open: false,
             is_slider_focused: false,
+            is_pointer_over_controls: false,
             last_activity_ms: 0,
             pointer_override_until_ms: 0,
             hold_started_ms: None,
@@ -86,6 +88,7 @@ impl ControlsState {
             || self.is_scrubbing
             || self.is_panel_or_popup_open
             || self.is_slider_focused
+            || self.is_pointer_over_controls
         {
             return false;
         }
@@ -252,6 +255,11 @@ mod tests {
         st.is_scrubbing = true;
         assert!(!st.tick(5_000));
         st.is_scrubbing = false;
+
+        // Hovering over toolbar/controls blocks auto-hide
+        st.is_pointer_over_controls = true;
+        assert!(!st.tick(5_000));
+        st.is_pointer_over_controls = false;
 
         // Now auto-hides cleanly
         assert!(st.tick(5_000));

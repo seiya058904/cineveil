@@ -30,10 +30,11 @@ use cineveil_core::settings::AppSettings;
 use cineveil_core::thumbnails::ThumbnailCache;
 use cineveil_engine::{EngineConfig, EngineEvent, MpvEngine, VideoTelemetry};
 use cineveil_platform::{
-    DisplayKeepAwake, NativeSystemEvent, attach_owned_overlay, capture_hwnd_bmp,
-    classify_win32_msg, pick_folder, pick_media_files, pick_subtitle_file,
-    register_user_file_associations, resolve_data_dir, resolve_screenshots_dir,
-    set_window_visible_no_activate, style_cinema_window, sync_overlay_to_client,
+    DisplayKeepAwake, NativeSystemEvent, are_user_file_associations_registered,
+    attach_owned_overlay, capture_hwnd_bmp, classify_win32_msg, pick_folder, pick_media_files,
+    pick_subtitle_file, register_user_file_associations, resolve_data_dir, resolve_screenshots_dir,
+    reveal_in_explorer, set_window_visible_no_activate, style_cinema_window,
+    sync_overlay_to_client, unregister_user_file_associations,
 };
 use ipc::{RustToUi, UiCommand};
 use std::sync::atomic::AtomicU64;
@@ -221,9 +222,27 @@ fn open_user_locations(
     origin: Option<QueueOrigin>,
     now_ms: u64,
 ) -> Result<(), String> {
-    if locations.len() == 1 && origin.is_none() && controller.settings().enqueue_neighboring_files {
+    if locations.len() == 1 {
         let single_path = Path::new(&locations[0]);
-        if single_path.is_file() {
+        if single_path.is_dir() {
+            let cancel = AtomicBool::new(false);
+            let found = scan_folders(&[single_path.to_path_buf()], None, 4, &cancel);
+            if found.is_empty() {
+                return Err("No playable media found in folder".to_owned());
+            }
+            let locs: Vec<String> = found.into_iter().map(|r| r.path).collect();
+            let title = single_path
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_else(|| "Folder".to_owned());
+            let dir_origin =
+                origin.or_else(|| Some(QueueOrigin::media_collection(&title, Some(&locations[0]))));
+            return controller.open_locations(locs, 0, dir_origin, now_ms);
+        }
+        if origin.is_none()
+            && controller.settings().enqueue_neighboring_files
+            && single_path.is_file()
+        {
             let neighbors = discover_neighboring_media(single_path);
             if neighbors.len() > 1 {
                 let target_norm = cineveil_core::media::normalize_location(&locations[0]);
@@ -235,16 +254,9 @@ fn open_user_locations(
                     .iter()
                     .position(|l| cineveil_core::media::normalize_location(l) == target_norm)
                     .unwrap_or(0);
-                let folder_name = single_path
-                    .parent()
-                    .and_then(|p| p.file_name())
-                    .map(|n| n.to_string_lossy().into_owned())
-                    .unwrap_or_else(|| "Folder".to_owned());
-                let folder_key = single_path
-                    .parent()
-                    .map(|p| p.to_string_lossy().into_owned());
-                let origin = QueueOrigin::media_collection(&folder_name, folder_key.as_deref());
-                return controller.open_locations(locs, idx, Some(origin), now_ms);
+                // Keep container origin unset (`TrackItemsIndividually = true` per BEHAVIOR.md §3)
+                // so individual played files record cleanly in Recent with duration & resume bars.
+                return controller.open_locations(locs, idx, None, now_ms);
             }
         }
     }
@@ -911,35 +923,38 @@ fn main() {
             }
 
             Event::UserEvent(AppEvent::LibraryScanned(records)) => {
-                if let Some(db) = controller.db() {
-                    let folders: Vec<String> = controller
-                        .settings()
-                        .library_folders
-                        .iter()
-                        .map(|p| p.to_string_lossy().into_owned())
-                        .collect();
-                    let videos: Vec<MediaRecord> = records
-                        .iter()
-                        .filter(|r| r.media_kind == MediaKind::Video)
-                        .cloned()
-                        .collect();
-                    let music: Vec<MediaRecord> = records
-                        .iter()
-                        .filter(|r| r.media_kind == MediaKind::Music)
-                        .cloned()
-                        .collect();
-                    let _ = db.save_library_cache(MediaKind::Video, &folders, &videos);
-                    let _ = db.save_library_cache(MediaKind::Music, &folders, &music);
-                }
-                push_home_data(&webview, &controller);
-                send_to_ui(
-                    &webview,
-                    &RustToUi::Notification {
-                        notification: AppNotification::Info {
-                            message: format!("Library indexed ({} items)", records.len()),
+                send_to_ui(&webview, &RustToUi::LibraryScanState { scanning: false });
+                if !scan_cancel.load(Ordering::Acquire) {
+                    if let Some(db) = controller.db() {
+                        let folders: Vec<String> = controller
+                            .settings()
+                            .library_folders
+                            .iter()
+                            .map(|p| p.to_string_lossy().into_owned())
+                            .collect();
+                        let videos: Vec<MediaRecord> = records
+                            .iter()
+                            .filter(|r| r.media_kind == MediaKind::Video)
+                            .cloned()
+                            .collect();
+                        let music: Vec<MediaRecord> = records
+                            .iter()
+                            .filter(|r| r.media_kind == MediaKind::Music)
+                            .cloned()
+                            .collect();
+                        let _ = db.save_library_cache(MediaKind::Video, &folders, &videos);
+                        let _ = db.save_library_cache(MediaKind::Music, &folders, &music);
+                    }
+                    push_home_data(&webview, &controller);
+                    send_to_ui(
+                        &webview,
+                        &RustToUi::Notification {
+                            notification: AppNotification::Info {
+                                message: format!("Library indexed ({} items)", records.len()),
+                            },
                         },
-                    },
-                );
+                    );
+                }
             }
 
             Event::UserEvent(AppEvent::Ui(cmd)) => {
@@ -980,6 +995,7 @@ fn main() {
                                 } else {
                                     "home".to_owned()
                                 },
+                                associations_registered: are_user_file_associations_registered(),
                             },
                         );
                         if last_telemetry.width > 0 {
@@ -1003,6 +1019,12 @@ fn main() {
                         if blocked && overlay_hidden_for_playback {
                             overlay_hidden_for_playback = false;
                             set_window_visible_no_activate(overlay_hwnd, true);
+                        }
+                    }
+                    UiCommand::SetPointerOverControls { over } => {
+                        controller.controls_mut().is_pointer_over_controls = over;
+                        if !over {
+                            controller.controls_mut().on_user_interaction(now);
                         }
                     }
                     UiCommand::PointerMoved => {
@@ -1029,6 +1051,26 @@ fn main() {
                             }
                         }
                     }
+                    UiCommand::PickOpenFolder => {
+                        if let Some(folder) = pick_folder(main_hwnd, "Open Media Folder — Cineveil") {
+                            let loc = folder.to_string_lossy().into_owned();
+                            match open_user_locations(&mut controller, vec![loc], 0, None, now) {
+                                Ok(()) => {
+                                    view_mode_player = true;
+                                    push_state(&webview, &mut controller, true, true);
+                                    push_home_data(&webview, &controller);
+                                }
+                                Err(err) => {
+                                    send_to_ui(
+                                        &webview,
+                                        &RustToUi::Notification {
+                                            notification: AppNotification::Error { message: err },
+                                        },
+                                    );
+                                }
+                            }
+                        }
+                    }
                     UiCommand::PickEnqueueFiles => {
                         let picked = pick_media_files(main_hwnd);
                         if !picked.is_empty() {
@@ -1051,9 +1093,26 @@ fn main() {
                             let mut next = controller.settings().clone();
                             if !next.library_folders.contains(&folder) {
                                 next.library_folders.push(folder);
-                                let _ = next.save_atomic(&settings_path);
+                                if let Err(err) = next.save_atomic(&settings_path) {
+                                    send_to_ui(
+                                        &webview,
+                                        &RustToUi::Notification {
+                                            notification: AppNotification::Error {
+                                                message: format!("Failed to save library folders: {err}"),
+                                            },
+                                        },
+                                    );
+                                }
                                 controller.update_settings(next.clone());
+                                send_to_ui(
+                                    &webview,
+                                    &RustToUi::SettingsSynced {
+                                        settings: Box::new(controller.settings().clone()),
+                                        associations_registered: are_user_file_associations_registered(),
+                                    },
+                                );
                             }
+                            send_to_ui(&webview, &RustToUi::LibraryScanState { scanning: true });
                             spawn_library_scan(
                                 next.library_folders,
                                 Arc::clone(&scan_cancel),
@@ -1061,23 +1120,97 @@ fn main() {
                             );
                         }
                     }
+                    UiCommand::RemoveLibraryFolder { path } => {
+                        let target = PathBuf::from(&path);
+                        let mut next = controller.settings().clone();
+                        let before = next.library_folders.len();
+                        next.library_folders.retain(|p| p != &target);
+                        if next.library_folders.len() != before {
+                            let _ = next.save_atomic(&settings_path);
+                            controller.update_settings(next.clone());
+                            send_to_ui(
+                                &webview,
+                                &RustToUi::SettingsSynced {
+                                    settings: Box::new(controller.settings().clone()),
+                                    associations_registered: are_user_file_associations_registered(),
+                                },
+                            );
+                            if next.library_folders.is_empty() {
+                                if let Some(db) = controller.db() {
+                                    let _ = db.save_library_cache(MediaKind::Video, &[], &[]);
+                                    let _ = db.save_library_cache(MediaKind::Music, &[], &[]);
+                                }
+                                push_home_data(&webview, &controller);
+                            } else {
+                                send_to_ui(&webview, &RustToUi::LibraryScanState { scanning: true });
+                                spawn_library_scan(
+                                    next.library_folders,
+                                    Arc::clone(&scan_cancel),
+                                    proxy.clone(),
+                                );
+                            }
+                        }
+                    }
                     UiCommand::RescanLibrary => {
                         let folders = controller.settings().library_folders.clone();
                         if !folders.is_empty() {
+                            send_to_ui(&webview, &RustToUi::LibraryScanState { scanning: true });
                             spawn_library_scan(folders, Arc::clone(&scan_cancel), proxy.clone());
                         }
+                    }
+                    UiCommand::CancelLibraryScan => {
+                        scan_cancel.store(true, Ordering::Release);
+                        send_to_ui(&webview, &RustToUi::LibraryScanState { scanning: false });
+                        send_to_ui(
+                            &webview,
+                            &RustToUi::Notification {
+                                notification: AppNotification::Info {
+                                    message: "Library scan cancelled".to_owned(),
+                                },
+                            },
+                        );
                     }
                     UiCommand::OpenLocations {
                         locations,
                         start_index,
                     } => {
-                        if open_user_locations(&mut controller, locations, start_index, None, now)
-                            .is_ok()
-                        {
-                            view_mode_player = true;
-                            push_state(&webview, &mut controller, true, true);
-                            push_home_data(&webview, &controller);
+                        match open_user_locations(&mut controller, locations, start_index, None, now) {
+                            Ok(()) => {
+                                view_mode_player = true;
+                                push_state(&webview, &mut controller, true, true);
+                                push_home_data(&webview, &controller);
+                            }
+                            Err(err) => {
+                                send_to_ui(
+                                    &webview,
+                                    &RustToUi::Notification {
+                                        notification: AppNotification::Error { message: err },
+                                    },
+                                );
+                            }
                         }
+                    }
+                    UiCommand::EnqueueLocations { locations } => {
+                        let count = locations.len();
+                        controller.enqueue_locations(locations, None);
+                        push_state(&webview, &mut controller, true, false);
+                        if count > 0 {
+                            send_to_ui(
+                                &webview,
+                                &RustToUi::Notification {
+                                    notification: AppNotification::Info {
+                                        message: format!(
+                                            "Added {count} {} to play queue",
+                                            if count == 1 { "item" } else { "items" }
+                                        ),
+                                    },
+                                },
+                            );
+                        }
+                    }
+                    UiCommand::RetryCurrent => {
+                        let _ = controller.retry_current(now);
+                        push_state(&webview, &mut controller, false, false);
                     }
                     UiCommand::TogglePlayPause => {
                         let _ = controller.toggle_play_pause(now);
@@ -1090,6 +1223,19 @@ fn main() {
                     UiCommand::SeekRelativeMs { delta_ms } => {
                         let _ = controller.seek_relative_ms(delta_ms, now);
                         push_state(&webview, &mut controller, false, false);
+                    }
+                    UiCommand::JumpToChapter { index } => {
+                        if let Ok(Some(_)) = controller.jump_to_chapter(index) {
+                            let title = controller
+                                .snapshot()
+                                .chapters
+                                .get(index)
+                                .map(|c| c.title.clone())
+                                .filter(|t| !t.is_empty())
+                                .unwrap_or_else(|| format!("Chapter {}", index + 1));
+                            send_to_ui(&webview, &RustToUi::Osd { text: title });
+                            push_state(&webview, &mut controller, false, false);
+                        }
                     }
                     UiCommand::FrameStep { forward } => {
                         let _ = if forward {
@@ -1110,12 +1256,17 @@ fn main() {
                         let _ = controller.play_queue_index(index, now);
                         push_state(&webview, &mut controller, true, true);
                     }
+                    UiCommand::MoveQueueItem { from, to } => {
+                        if controller.move_queue_item(from, to) {
+                            push_state(&webview, &mut controller, true, false);
+                        }
+                    }
                     UiCommand::RemoveQueueSlot { slot_id } => {
                         controller.remove_queue_slot(cineveil_core::queue::QueueSlotId(slot_id), now);
                         push_state(&webview, &mut controller, true, false);
                     }
                     UiCommand::ClearQueue => {
-                        let _ = controller.stop(now);
+                        let _ = controller.clear_queue(now);
                         push_state(&webview, &mut controller, true, false);
                     }
                     UiCommand::ToggleShuffle => {
@@ -1191,12 +1342,34 @@ fn main() {
                             push_state(&webview, &mut controller, false, false);
                         }
                     }
+                    UiCommand::ResetSubtitleDelay => {
+                        if controller.reset_subtitle_delay().is_ok() {
+                            send_to_ui(
+                                &webview,
+                                &RustToUi::Osd {
+                                    text: "Subtitle sync reset (0 ms)".to_owned(),
+                                },
+                            );
+                            push_state(&webview, &mut controller, false, false);
+                        }
+                    }
                     UiCommand::AdjustAudioDelay { delta_ms } => {
                         if let Ok(ms) = controller.adjust_audio_delay_ms(delta_ms) {
                             send_to_ui(
                                 &webview,
                                 &RustToUi::Osd {
                                     text: format!("Audio sync {ms:+} ms"),
+                                },
+                            );
+                            push_state(&webview, &mut controller, false, false);
+                        }
+                    }
+                    UiCommand::ResetAudioDelay => {
+                        if controller.reset_audio_delay().is_ok() {
+                            send_to_ui(
+                                &webview,
+                                &RustToUi::Osd {
+                                    text: "Audio sync reset (0 ms)".to_owned(),
                                 },
                             );
                             push_state(&webview, &mut controller, false, false);
@@ -1301,13 +1474,69 @@ fn main() {
                         );
                     }
                     UiCommand::UpdateSettings { settings: next } => {
-                        let _ = next.save_atomic(&settings_path);
                         controller.update_settings(next);
+                        if let Err(err) = controller.settings().save_atomic(&settings_path) {
+                            send_to_ui(
+                                &webview,
+                                &RustToUi::Notification {
+                                    notification: AppNotification::Error {
+                                        message: format!("Could not save settings: {err}"),
+                                    },
+                                },
+                            );
+                        }
+                        send_to_ui(
+                            &webview,
+                            &RustToUi::SettingsSynced {
+                                settings: Box::new(controller.settings().clone()),
+                                associations_registered: are_user_file_associations_registered(),
+                            },
+                        );
+                        push_state(&webview, &mut controller, false, false);
+                    }
+                    UiCommand::ResetSettings => {
+                        let folders = controller.settings().library_folders.clone();
+                        let defaults = AppSettings {
+                            library_folders: folders,
+                            ..AppSettings::default()
+                        };
+                        controller.update_settings(defaults);
+                        match controller.settings().save_atomic(&settings_path) {
+                            Ok(()) => send_to_ui(
+                                &webview,
+                                &RustToUi::Notification {
+                                    notification: AppNotification::Info {
+                                        message: "Settings restored to defaults".to_owned(),
+                                    },
+                                },
+                            ),
+                            Err(err) => send_to_ui(
+                                &webview,
+                                &RustToUi::Notification {
+                                    notification: AppNotification::Error {
+                                        message: format!("Failed to save default settings: {err}"),
+                                    },
+                                },
+                            ),
+                        }
+                        send_to_ui(
+                            &webview,
+                            &RustToUi::SettingsSynced {
+                                settings: Box::new(controller.settings().clone()),
+                                associations_registered: are_user_file_associations_registered(),
+                            },
+                        );
                         push_state(&webview, &mut controller, false, false);
                     }
                     UiCommand::ClearRecent => {
                         if let Some(db) = controller.db() {
                             let _ = db.clear_recent_entries();
+                        }
+                        push_home_data(&webview, &controller);
+                    }
+                    UiCommand::RemoveRecentEntry { id } => {
+                        if let Some(db) = controller.db() {
+                            let _ = db.delete_recent_entry(&id);
                         }
                         push_home_data(&webview, &controller);
                     }
@@ -1338,6 +1567,21 @@ fn main() {
                             );
                         }
                     }
+                    UiCommand::RenamePlaylist { id, name } => {
+                        if let Some(db) = controller.db()
+                            && db.rename_playlist(&id, &name).unwrap_or(false)
+                        {
+                            push_home_data(&webview, &controller);
+                            send_to_ui(
+                                &webview,
+                                &RustToUi::Notification {
+                                    notification: AppNotification::Info {
+                                        message: format!("Renamed playlist to \"{}\"", name.trim()),
+                                    },
+                                },
+                            );
+                        }
+                    }
                     UiCommand::PlaySavedPlaylist { id } => {
                         if let Some(db) = controller.db()
                             && let Ok(Some(pl)) = db.load_playlist(&id)
@@ -1361,16 +1605,26 @@ fn main() {
                     UiCommand::RegisterFileAssociations => {
                         if let Ok(exe) = std::env::current_exe() {
                             match register_user_file_associations(&exe) {
-                                Ok(count) => send_to_ui(
-                                    &webview,
-                                    &RustToUi::Notification {
-                                        notification: AppNotification::Info {
-                                            message: format!(
-                                                "Registered Cineveil for {count} media formats in Windows Open With"
-                                            ),
+                                Ok(count) => {
+                                    send_to_ui(
+                                        &webview,
+                                        &RustToUi::SettingsSynced {
+                                            settings: Box::new(controller.settings().clone()),
+                                            associations_registered:
+                                                are_user_file_associations_registered(),
                                         },
-                                    },
-                                ),
+                                    );
+                                    send_to_ui(
+                                        &webview,
+                                        &RustToUi::Notification {
+                                            notification: AppNotification::Info {
+                                                message: format!(
+                                                    "Registered Cineveil for {count} media formats in Windows Open With"
+                                                ),
+                                            },
+                                        },
+                                    );
+                                }
                                 Err(err) => send_to_ui(
                                     &webview,
                                     &RustToUi::Notification {
@@ -1378,6 +1632,46 @@ fn main() {
                                     },
                                 ),
                             }
+                        }
+                    }
+                    UiCommand::UnregisterFileAssociations => {
+                        match unregister_user_file_associations() {
+                            Ok(count) => {
+                                send_to_ui(
+                                    &webview,
+                                    &RustToUi::SettingsSynced {
+                                        settings: Box::new(controller.settings().clone()),
+                                        associations_registered:
+                                            are_user_file_associations_registered(),
+                                    },
+                                );
+                                send_to_ui(
+                                    &webview,
+                                    &RustToUi::Notification {
+                                        notification: AppNotification::Info {
+                                            message: format!(
+                                                "Removed Cineveil Open With associations ({count} formats cleaned)"
+                                            ),
+                                        },
+                                    },
+                                );
+                            }
+                            Err(err) => send_to_ui(
+                                &webview,
+                                &RustToUi::Notification {
+                                    notification: AppNotification::Error { message: err },
+                                },
+                            ),
+                        }
+                    }
+                    UiCommand::RevealInExplorer { path } => {
+                        if let Err(err) = reveal_in_explorer(Path::new(&path)) {
+                            send_to_ui(
+                                &webview,
+                                &RustToUi::Notification {
+                                    notification: AppNotification::Error { message: err },
+                                },
+                            );
                         }
                     }
                 }

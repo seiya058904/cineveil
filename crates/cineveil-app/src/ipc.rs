@@ -20,24 +20,39 @@ pub enum UiCommand {
     SetHudBlocked {
         blocked: bool,
     },
+    SetPointerOverControls {
+        over: bool,
+    },
     PointerMoved,
     UserActivity,
     PickFiles,
+    PickOpenFolder,
     PickEnqueueFiles,
     PickSubtitleFile,
     PickLibraryFolder,
+    RemoveLibraryFolder {
+        path: String,
+    },
     RescanLibrary,
+    CancelLibraryScan,
     OpenLocations {
         locations: Vec<String>,
         #[serde(default)]
         start_index: usize,
     },
+    EnqueueLocations {
+        locations: Vec<String>,
+    },
+    RetryCurrent,
     TogglePlayPause,
     SeekAbsoluteMs {
         position_ms: i64,
     },
     SeekRelativeMs {
         delta_ms: i64,
+    },
+    JumpToChapter {
+        index: usize,
     },
     FrameStep {
         forward: bool,
@@ -46,6 +61,10 @@ pub enum UiCommand {
     PreviousTrack,
     PlayQueueIndex {
         index: usize,
+    },
+    MoveQueueItem {
+        from: usize,
+        to: usize,
     },
     RemoveQueueSlot {
         slot_id: u64,
@@ -75,9 +94,11 @@ pub enum UiCommand {
     AdjustSubtitleDelay {
         delta_ms: i64,
     },
+    ResetSubtitleDelay,
     AdjustAudioDelay {
         delta_ms: i64,
     },
+    ResetAudioDelay,
     SetAspectRatio {
         aspect: String,
     },
@@ -91,8 +112,16 @@ pub enum UiCommand {
     UpdateSettings {
         settings: AppSettings,
     },
+    ResetSettings,
     ClearRecent,
+    RemoveRecentEntry {
+        id: String,
+    },
     SaveQueueAsPlaylist {
+        name: String,
+    },
+    RenamePlaylist {
+        id: String,
         name: String,
     },
     PlaySavedPlaylist {
@@ -102,6 +131,10 @@ pub enum UiCommand {
         id: String,
     },
     RegisterFileAssociations,
+    UnregisterFileAssociations,
+    RevealInExplorer {
+        path: String,
+    },
 }
 
 /// Typed messages pushed from Rust to `window.__cineveilReceive(msg)`.
@@ -117,6 +150,14 @@ pub enum RustToUi {
         playlists: Vec<PlaylistRecord>,
         thumbs: HashMap<String, String>,
         initial_mode: String,
+        associations_registered: bool,
+    },
+    SettingsSynced {
+        settings: Box<AppSettings>,
+        associations_registered: bool,
+    },
+    LibraryScanState {
+        scanning: bool,
     },
     State {
         snapshot: Box<PlayerSnapshot>,

@@ -80,6 +80,8 @@ pub struct RecentEntry {
     pub subtitle: Option<String>,
     pub last_played_unix_ms: i64,
     pub media_record: Option<MediaRecord>,
+    #[serde(default)]
+    pub resume_position_ms: i64,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -351,6 +353,19 @@ impl CineveilDb {
         Ok(())
     }
 
+    pub fn rename_playlist(&self, id: &str, new_name: &str) -> Result<bool, PersistenceError> {
+        let trimmed = new_name.trim();
+        if trimmed.is_empty() {
+            return Ok(false);
+        }
+        let conn = self.connect()?;
+        let updated = conn.execute(
+            "UPDATE playlists SET display_name = ?1, last_updated = ?2 WHERE id = ?3;",
+            params![trimmed, now_unix_ms(), id],
+        )?;
+        Ok(updated > 0)
+    }
+
     // ---- Recent Media Entries (capped at 100) --------------------------------------------------
 
     pub fn upsert_recent_entry(
@@ -384,6 +399,33 @@ impl CineveilDb {
                 entry.last_played_unix_ms
             ],
         )?;
+
+        if let Some(ref rec) = entry.media_record {
+            tx.execute(
+                "INSERT INTO media_records
+                 (path, title, media_type, date_added, duration_ms, year, artist, album, genre, width, height, size_bytes)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)
+                 ON CONFLICT(path) DO UPDATE SET
+                   title = CASE WHEN excluded.title != '' THEN excluded.title ELSE media_records.title END,
+                   duration_ms = CASE WHEN excluded.duration_ms > 0 THEN excluded.duration_ms ELSE media_records.duration_ms END,
+                   width = CASE WHEN excluded.width > 0 THEN excluded.width ELSE media_records.width END,
+                   height = CASE WHEN excluded.height > 0 THEN excluded.height ELSE media_records.height END;",
+                params![
+                    rec.path,
+                    rec.title,
+                    rec.media_kind as i32,
+                    rec.date_added_unix_ms,
+                    rec.duration_ms,
+                    rec.year as i64,
+                    rec.artist,
+                    rec.album,
+                    rec.genre,
+                    rec.width as i64,
+                    rec.height as i64,
+                    rec.size_bytes as i64,
+                ],
+            )?;
+        }
 
         if max_entries > 0 {
             tx.execute(
@@ -458,6 +500,11 @@ impl CineveilDb {
                         subtitle: row.get(4)?,
                         last_played_unix_ms: row.get(5)?,
                         media_record,
+                        resume_position_ms: row
+                            .get::<_, Option<i64>>(18)
+                            .ok()
+                            .flatten()
+                            .unwrap_or(0),
                     })
                 },
             )?
@@ -941,9 +988,11 @@ ORDER BY pi.sort_order, pi.id;
 const SELECT_RECENT_WITH_METADATA_SQL: &str = r#"
 SELECT re.id, re.kind, re.source_id, re.title, re.subtitle, re.last_played,
        mr.path, mr.title, mr.media_type, mr.date_added, mr.duration_ms, mr.year,
-       mr.artist, mr.album, mr.genre, mr.width, mr.height, mr.size_bytes
+       mr.artist, mr.album, mr.genre, mr.width, mr.height, mr.size_bytes,
+       pp.position_ms
 FROM recent_entries re
 LEFT JOIN media_records mr ON re.kind = ?1 AND mr.path = re.source_id
+LEFT JOIN playback_progress pp ON lower(pp.location) = lower(re.source_id)
 ORDER BY re.last_played DESC
 LIMIT ?2;
 "#;
@@ -1026,6 +1075,7 @@ mod tests {
                 subtitle: None,
                 last_played_unix_ms: 1_000 + i as i64,
                 media_record: None,
+                resume_position_ms: 0,
             };
             db.upsert_recent_entry(&entry, None, MAX_RECENT_ENTRIES)
                 .unwrap();
@@ -1034,6 +1084,34 @@ mod tests {
         assert_eq!(recent.len(), 100);
         assert_eq!(recent[0].title, "Clip 109");
         assert_eq!(recent[99].title, "Clip 10");
+
+        // Playlist rename persists cleanly
+        assert!(db.rename_playlist("pl_fav", "Late Night Cinema").unwrap());
+        let renamed = db.load_playlist("pl_fav").unwrap().unwrap();
+        assert_eq!(renamed.display_name, "Late Night Cinema");
+
+        // Recent entry joins persisted duration + playback_progress resume position
+        let mut dur_rec = MediaRecord::minimal(r"C:\Vid\a.mkv", MediaKind::Video);
+        dur_rec.duration_ms = 5_400_000;
+        let single_recent = RecentEntry {
+            id: "0|c:\\vid\\a.mkv".to_owned(),
+            kind: RecentKind::SingleMedia,
+            source_id: r"C:\Vid\a.mkv".to_owned(),
+            title: "Midnight Harbor".to_owned(),
+            subtitle: None,
+            last_played_unix_ms: 99_999,
+            media_record: Some(dur_rec),
+            resume_position_ms: 0,
+        };
+        db.upsert_recent_entry(&single_recent, None, MAX_RECENT_ENTRIES)
+            .unwrap();
+        let refreshed = db.load_recent_entries(5).unwrap();
+        assert_eq!(refreshed[0].source_id, r"C:\Vid\a.mkv");
+        assert_eq!(refreshed[0].resume_position_ms, 42_000);
+        assert_eq!(
+            refreshed[0].media_record.as_ref().map(|r| r.duration_ms),
+            Some(5_400_000)
+        );
     }
 
     #[test]
