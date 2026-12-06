@@ -10,6 +10,7 @@
 
 mod ipc;
 
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
@@ -17,13 +18,14 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use cineveil_core::PlaybackState;
 use cineveil_core::controller::{AppNotification, PlayerController};
-use cineveil_core::library::scan_folders;
+use cineveil_core::library::{discover_neighboring_media, scan_folders};
 use cineveil_core::media::{MediaKind, is_supported_subtitle, media_kind_for_path};
 use cineveil_core::persistence::{
-    CineveilDb, MAX_RECENT_ENTRIES, MediaRecord, PlaylistRecord, now_unix_ms,
+    CineveilDb, MAX_RECENT_ENTRIES, MediaRecord, PlaylistRecord, RecentEntry, now_unix_ms,
 };
 use cineveil_core::queue::QueueOrigin;
 use cineveil_core::settings::AppSettings;
+use cineveil_core::thumbnails::ThumbnailCache;
 use cineveil_engine::{EngineConfig, EngineEvent, MpvEngine, VideoTelemetry};
 use cineveil_platform::{
     DisplayKeepAwake, NativeSystemEvent, attach_owned_overlay, capture_hwnd_bmp,
@@ -36,7 +38,7 @@ use tao::dpi::LogicalSize;
 use tao::event::{Event, StartCause, WindowEvent};
 use tao::event_loop::{ControlFlow, EventLoopBuilder};
 use tao::platform::windows::{EventLoopBuilderExtWindows, WindowBuilderExtWindows};
-use tao::window::{Fullscreen, Window, WindowBuilder};
+use tao::window::{Fullscreen, Icon, Window, WindowBuilder};
 use tracing::{error, info, warn};
 use tracing_subscriber::EnvFilter;
 use wry::http::Response;
@@ -131,6 +133,118 @@ fn app_now_ms(boot: Instant) -> u64 {
     boot.elapsed().as_millis() as u64
 }
 
+/// Rasterize Cineveil's original dark-slate + warm-amber play prism icon (48x48 RGBA)
+/// for Windows titlebar and taskbar identity with zero extra image crate dependencies.
+fn create_cineveil_window_icon() -> Option<Icon> {
+    const SIZE: usize = 48;
+    let mut rgba = vec![0u8; SIZE * SIZE * 4];
+    let center = (SIZE as f32 - 1.0) * 0.5;
+    let half = 21.0_f32;
+    let radius = 9.0_f32;
+
+    for y in 0..SIZE {
+        for x in 0..SIZE {
+            let fx = x as f32;
+            let fy = y as f32;
+            let dx = (fx - center).abs() - (half - radius);
+            let dy = (fy - center).abs() - (half - radius);
+            let out_d =
+                (dx.max(0.0).powi(2) + dy.max(0.0).powi(2)).sqrt() + dx.max(dy).min(0.0) - radius;
+
+            let idx = (y * SIZE + x) * 4;
+            if out_d > 0.75 {
+                continue;
+            }
+
+            let alpha_cov = (0.75 - out_d).clamp(0.0, 1.0);
+            let mut r = 20.0_f32 + (1.0 - (fy / SIZE as f32)) * 10.0;
+            let mut g = 28.0_f32 + (1.0 - (fy / SIZE as f32)) * 12.0;
+            let mut b = 35.0_f32 + (1.0 - (fy / SIZE as f32)) * 14.0;
+            if out_d > -1.4 {
+                r += 24.0;
+                g += 30.0;
+                b += 35.0;
+            }
+
+            let (ax, ay) = (19.0_f32, 14.5_f32);
+            let (bx, by) = (19.0_f32, 33.5_f32);
+            let (cx, cy) = (34.5_f32, 24.0_f32);
+            let e1 = (bx - ax) * (fy - ay) - (by - ay) * (fx - ax);
+            let e2 = (cx - bx) * (fy - by) - (cy - by) * (fx - bx);
+            let e3 = (ax - cx) * (fy - cy) - (ay - cy) * (fx - cx);
+            if e1 <= 0.0 && e2 <= 0.0 && e3 <= 0.0 {
+                r = 243.0;
+                g = 196.0;
+                b = 60.0;
+            }
+
+            rgba[idx] = r.clamp(0.0, 255.0) as u8;
+            rgba[idx + 1] = g.clamp(0.0, 255.0) as u8;
+            rgba[idx + 2] = b.clamp(0.0, 255.0) as u8;
+            rgba[idx + 3] = (alpha_cov * 255.0) as u8;
+        }
+    }
+    Icon::from_rgba(rgba, SIZE as u32, SIZE as u32).ok()
+}
+
+fn collect_thumb_urls(
+    cache: &ThumbnailCache,
+    recent: &[RecentEntry],
+    library: &[MediaRecord],
+) -> HashMap<String, String> {
+    let mut map = HashMap::new();
+    for r in recent {
+        if let Some(key) = cache.existing_key(&r.source_id) {
+            map.insert(r.source_id.clone(), format!("/thumb/{key}.jpg"));
+        }
+    }
+    for m in library {
+        if !map.contains_key(&m.path)
+            && let Some(key) = cache.existing_key(&m.path)
+        {
+            map.insert(m.path.clone(), format!("/thumb/{key}.jpg"));
+        }
+    }
+    map
+}
+
+fn open_user_locations(
+    controller: &mut PlayerController<MpvEngine>,
+    locations: Vec<String>,
+    start_index: usize,
+    origin: Option<QueueOrigin>,
+    now_ms: u64,
+) -> Result<(), String> {
+    if locations.len() == 1 && origin.is_none() && controller.settings().enqueue_neighboring_files {
+        let single_path = Path::new(&locations[0]);
+        if single_path.is_file() {
+            let neighbors = discover_neighboring_media(single_path);
+            if neighbors.len() > 1 {
+                let target_norm = cineveil_core::media::normalize_location(&locations[0]);
+                let locs: Vec<String> = neighbors
+                    .into_iter()
+                    .map(|p| p.to_string_lossy().into_owned())
+                    .collect();
+                let idx = locs
+                    .iter()
+                    .position(|l| cineveil_core::media::normalize_location(l) == target_norm)
+                    .unwrap_or(0);
+                let folder_name = single_path
+                    .parent()
+                    .and_then(|p| p.file_name())
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| "Folder".to_owned());
+                let folder_key = single_path
+                    .parent()
+                    .map(|p| p.to_string_lossy().into_owned());
+                let origin = QueueOrigin::media_collection(&folder_name, folder_key.as_deref());
+                return controller.open_locations(locs, idx, Some(origin), now_ms);
+            }
+        }
+    }
+    controller.open_locations(locations, start_index, origin, now_ms)
+}
+
 fn main() {
     tracing_subscriber::fmt()
         .with_env_filter(
@@ -141,8 +255,9 @@ fn main() {
     let cli = CliOptions::parse();
     let boot = Instant::now();
 
-    // Resolve durable data directory & load settings + SQLite database.
+    // Resolve durable data directory & load settings + SQLite database + bounded thumbnail cache.
     let data_dir = resolve_data_dir(cli.portable);
+    let thumb_cache = Arc::new(ThumbnailCache::default_in(&data_dir));
     let settings_path = data_dir.join("settings.json");
     let settings = AppSettings::load_or_default(&settings_path);
     let db = match CineveilDb::open_in_folder(&data_dir) {
@@ -189,6 +304,7 @@ fn main() {
 
     let main_window = WindowBuilder::new()
         .with_title("Cineveil")
+        .with_window_icon(create_cineveil_window_icon())
         .with_inner_size(LogicalSize::new(1180.0, 680.0))
         .with_min_inner_size(LogicalSize::new(420.0, 260.0))
         .with_decorations(true)
@@ -217,10 +333,28 @@ fn main() {
     sync_overlay_to_client(main_hwnd, overlay_hwnd);
 
     let ipc_proxy = proxy.clone();
+    let proto_thumbs = Arc::clone(&thumb_cache);
     let webview = WebViewBuilder::new()
         .with_transparent(true)
-        .with_custom_protocol("cineveil".to_owned(), |_id, req| {
+        .with_custom_protocol("cineveil".to_owned(), move |_id, req| {
             let path = req.uri().path();
+            if let Some(key) = path.strip_prefix("/thumb/") {
+                if let Some(file_path) = proto_thumbs.resolve_key_path(key)
+                    && let Ok(bytes) = std::fs::read(&file_path)
+                {
+                    return Response::builder()
+                        .status(200)
+                        .header("Content-Type", "image/jpeg")
+                        .header("Cache-Control", "public, max-age=86400")
+                        .body(std::borrow::Cow::Owned(bytes))
+                        .expect("thumb response");
+                }
+                return Response::builder()
+                    .status(404)
+                    .header("Content-Type", "text/plain")
+                    .body(std::borrow::Cow::Borrowed(&b"not found"[..]))
+                    .expect("404 response");
+            }
             let (body, mime): (&[u8], &str) = match path {
                 "/tokens.css" => (TOKENS_CSS.as_bytes(), "text/css; charset=utf-8"),
                 "/styles.css" => (STYLES_CSS.as_bytes(), "text/css; charset=utf-8"),
@@ -289,12 +423,15 @@ fn main() {
 
     if !cli.initial_files.is_empty() {
         let now = app_now_ms(boot);
-        if let Err(err) = controller.open_locations(cli.initial_files.clone(), 0, None, now) {
+        if let Err(err) =
+            open_user_locations(&mut controller, cli.initial_files.clone(), 0, None, now)
+        {
             warn!(error = %err, "failed to open CLI media");
         }
     }
 
-    let push_home_data = |wv: &WebView, ctrl: &PlayerController<MpvEngine>| {
+    let push_thumbs = Arc::clone(&thumb_cache);
+    let push_home_data = move |wv: &WebView, ctrl: &PlayerController<MpvEngine>| {
         if let Some(db) = ctrl.db() {
             let recent = db
                 .load_recent_entries(MAX_RECENT_ENTRIES)
@@ -307,12 +444,14 @@ fn main() {
                 library.extend(music.records);
             }
             let playlists = db.list_playlists().unwrap_or_default();
+            let thumbs = collect_thumb_urls(&push_thumbs, &recent, &library);
             send_to_ui(
                 wv,
                 &RustToUi::HomeData {
                     recent: Some(recent),
                     library: Some(library),
                     playlists: Some(playlists),
+                    thumbs: Some(thumbs),
                 },
             );
         }
@@ -619,6 +758,21 @@ fn main() {
                 let now = app_now_ms(boot);
                 if let EngineEvent::VideoReconfig { ref telemetry, .. } = ev {
                     last_telemetry = (**telemetry).clone();
+                    if last_telemetry.width > 0 {
+                        let loc = controller.snapshot().current_location;
+                        if !loc.is_empty()
+                            && thumb_cache.existing_key(&loc).is_none()
+                            && thumb_cache.ensure_dir().is_ok()
+                        {
+                            let stage = thumb_cache.stage_temp_path(&loc);
+                            if controller.backend().screenshot_to_file(&stage, false).is_ok()
+                                && thumb_cache.commit_staged(&loc).is_ok()
+                                && ui_ready
+                            {
+                                push_home_data(&webview, &controller);
+                            }
+                        }
+                    }
                     if ui_ready {
                         send_to_ui(
                             &webview,
@@ -695,6 +849,7 @@ fn main() {
                         } else {
                             (Vec::new(), Vec::new(), Vec::new())
                         };
+                        let thumbs = collect_thumb_urls(&thumb_cache, &recent, &library);
                         send_to_ui(
                             &webview,
                             &RustToUi::Bootstrap {
@@ -704,6 +859,7 @@ fn main() {
                                 recent,
                                 library,
                                 playlists,
+                                thumbs,
                                 initial_mode: if view_mode_player {
                                     "player".to_owned()
                                 } else {
@@ -751,7 +907,7 @@ fn main() {
                                 .into_iter()
                                 .map(|p| p.to_string_lossy().into_owned())
                                 .collect();
-                            if controller.open_locations(locs, 0, None, now).is_ok() {
+                            if open_user_locations(&mut controller, locs, 0, None, now).is_ok() {
                                 view_mode_player = true;
                                 push_state(&webview, &mut controller, true, true);
                                 push_home_data(&webview, &controller);
@@ -800,7 +956,9 @@ fn main() {
                         locations,
                         start_index,
                     } => {
-                        if controller.open_locations(locations, start_index, None, now).is_ok() {
+                        if open_user_locations(&mut controller, locations, start_index, None, now)
+                            .is_ok()
+                        {
                             view_mode_player = true;
                             push_state(&webview, &mut controller, true, true);
                             push_home_data(&webview, &controller);
@@ -1142,10 +1300,7 @@ fn handle_dropped_path<F1, F2>(
         let kind = media_kind_for_path(path);
         if kind != MediaKind::Unknown {
             let loc = path.to_string_lossy().into_owned();
-            if controller
-                .open_locations(vec![loc], 0, None, now_ms)
-                .is_ok()
-            {
+            if open_user_locations(controller, vec![loc], 0, None, now_ms).is_ok() {
                 *view_mode_player = true;
                 if *overlay_hidden {
                     *overlay_hidden = false;

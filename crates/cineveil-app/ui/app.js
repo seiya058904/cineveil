@@ -15,6 +15,8 @@
     recent: [],
     library: [],
     playlists: [],
+    thumbs: {},
+    libraryLimit: 120,
     settings: null,
     telemetry: null,
     isFullscreen: false,
@@ -462,7 +464,21 @@
         tile.title = entry.source_id;
         const poster = document.createElement("div");
         poster.className = "tile-poster";
-        poster.textContent = "▶";
+        const thumbUrl = state.thumbs && state.thumbs[entry.source_id];
+        if (thumbUrl) {
+          const img = document.createElement("img");
+          img.src = thumbUrl;
+          img.alt = "";
+          img.loading = "lazy";
+          img.decoding = "async";
+          img.addEventListener("error", () => {
+            img.remove();
+            if (!poster.textContent) poster.prepend("▶");
+          });
+          poster.appendChild(img);
+        } else {
+          poster.textContent = "▶";
+        }
         if (entry.media_record && entry.media_record.duration_ms > 0) {
           const b = document.createElement("span");
           b.className = "tile-badge tabular";
@@ -535,14 +551,29 @@
       }
       const grid = document.createElement("div");
       grid.className = "media-grid";
-      for (const rec of items.slice(0, 200)) {
+      const visibleCount = Math.min(items.length, state.libraryLimit);
+      for (const rec of items.slice(0, visibleCount)) {
         const tile = document.createElement("button");
         tile.type = "button";
         tile.className = "media-tile";
         tile.title = rec.path;
         const poster = document.createElement("div");
         poster.className = "tile-poster";
-        poster.textContent = rec.media_kind === "music" ? "♪" : "▶";
+        const thumbUrl = state.thumbs && state.thumbs[rec.path];
+        if (thumbUrl && rec.media_kind !== "music") {
+          const img = document.createElement("img");
+          img.src = thumbUrl;
+          img.alt = "";
+          img.loading = "lazy";
+          img.decoding = "async";
+          img.addEventListener("error", () => {
+            img.remove();
+            if (!poster.textContent) poster.prepend("▶");
+          });
+          poster.appendChild(img);
+        } else {
+          poster.textContent = rec.media_kind === "music" ? "♪" : "▶";
+        }
         const meta = document.createElement("div");
         meta.className = "tile-meta";
         const t = document.createElement("div");
@@ -559,6 +590,22 @@
         grid.appendChild(tile);
       }
       container.appendChild(grid);
+      if (items.length > visibleCount) {
+        const moreWrap = document.createElement("div");
+        moreWrap.style.display = "flex";
+        moreWrap.style.justifyContent = "center";
+        moreWrap.style.padding = "18px 0 8px";
+        const moreBtn = document.createElement("button");
+        moreBtn.type = "button";
+        moreBtn.className = "btn-secondary";
+        moreBtn.textContent = `Show more (${items.length - visibleCount} remaining)`;
+        moreBtn.addEventListener("click", () => {
+          state.libraryLimit += 120;
+          renderHome();
+        });
+        moreWrap.appendChild(moreBtn);
+        container.appendChild(moreWrap);
+      }
     } else if (state.homeTab === "playlists") {
       const items = (state.playlists || []).filter(
         (p) => !query || p.display_name.toLowerCase().includes(query)
@@ -911,6 +958,16 @@
         ],
         (v) => {
           cur.max_volume = Number(v);
+          saveSettings();
+        }
+      );
+      addToggle(
+        gPlay,
+        "Enqueue neighboring files in folder",
+        "Automatically queue sibling videos when opening a single file",
+        Boolean(cur.enqueue_neighboring_files),
+        (v) => {
+          cur.enqueue_neighboring_files = v;
           saveSettings();
         }
       );
@@ -1332,6 +1389,7 @@
         state.recent = msg.recent || [];
         state.library = msg.library || [];
         state.playlists = msg.playlists || [];
+        state.thumbs = msg.thumbs || {};
         state.snapshot = msg.snapshot;
         state.queue = msg.queue || [];
         applyVisualSettings(state.settings);
@@ -1356,6 +1414,7 @@
         if (msg.recent) state.recent = msg.recent;
         if (msg.library) state.library = msg.library;
         if (msg.playlists) state.playlists = msg.playlists;
+        if (msg.thumbs) state.thumbs = msg.thumbs;
         renderHome();
         break;
       case "window_state":

@@ -13,6 +13,7 @@ pub mod progress;
 pub mod queue;
 pub mod settings;
 pub mod subtitles;
+pub mod thumbnails;
 
 use serde::{Deserialize, Serialize};
 

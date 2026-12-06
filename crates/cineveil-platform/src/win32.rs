@@ -495,3 +495,109 @@ impl Drop for DisplayKeepAwake {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn make_msg(hwnd: isize, message: u32, wparam: usize, lparam: isize) -> MSG {
+        MSG {
+            hwnd: hwnd as HWND,
+            message,
+            wParam: wparam,
+            lParam: lparam,
+            time: 0,
+            pt: POINT { x: 0, y: 0 },
+        }
+    }
+
+    #[test]
+    fn classify_win32_msg_maps_media_keys_power_display_and_pointer_events() {
+        let main_hwnd: isize = 0x1234;
+        let other_hwnd: isize = 0x5678;
+
+        assert_eq!(
+            unsafe { classify_win32_msg(std::ptr::null(), main_hwnd) },
+            None
+        );
+
+        let cases = [
+            (
+                APPCOMMAND_MEDIA_PLAY_PAUSE,
+                NativeSystemEvent::MediaPlayPause,
+            ),
+            (APPCOMMAND_MEDIA_PLAY, NativeSystemEvent::MediaPlay),
+            (APPCOMMAND_MEDIA_PAUSE, NativeSystemEvent::MediaPause),
+            (APPCOMMAND_MEDIA_STOP, NativeSystemEvent::MediaStop),
+            (APPCOMMAND_MEDIA_NEXTTRACK, NativeSystemEvent::MediaNext),
+            (
+                APPCOMMAND_MEDIA_PREVIOUSTRACK,
+                NativeSystemEvent::MediaPrevious,
+            ),
+            (APPCOMMAND_VOLUME_MUTE, NativeSystemEvent::VolumeMute),
+            (APPCOMMAND_VOLUME_UP, NativeSystemEvent::VolumeUp),
+            (APPCOMMAND_VOLUME_DOWN, NativeSystemEvent::VolumeDown),
+        ];
+        for (cmd, expected) in cases {
+            let m = make_msg(
+                other_hwnd,
+                WM_APPCOMMAND,
+                0,
+                ((cmd as isize) << 16) | 0x8000,
+            );
+            let ev = unsafe { classify_win32_msg((&raw const m).cast(), main_hwnd) };
+            assert_eq!(ev, Some(expected));
+        }
+
+        let suspend = make_msg(main_hwnd, WM_POWERBROADCAST, PBT_APMSUSPEND as usize, 0);
+        assert_eq!(
+            unsafe { classify_win32_msg((&raw const suspend).cast(), main_hwnd) },
+            Some(NativeSystemEvent::SystemSuspending)
+        );
+        let disp = make_msg(main_hwnd, WM_DISPLAYCHANGE, 32, 0);
+        assert_eq!(
+            unsafe { classify_win32_msg((&raw const disp).cast(), main_hwnd) },
+            Some(NativeSystemEvent::DisplayChanged)
+        );
+
+        let wake_main = make_msg(main_hwnd, WM_MOUSEMOVE, 0, 0);
+        let wake_other = make_msg(other_hwnd, WM_MOUSEMOVE, 0, 0);
+        assert_eq!(
+            unsafe { classify_win32_msg((&raw const wake_main).cast(), main_hwnd) },
+            Some(NativeSystemEvent::WakeOverlay)
+        );
+        assert_eq!(
+            unsafe { classify_win32_msg((&raw const wake_other).cast(), main_hwnd) },
+            None
+        );
+
+        let click = make_msg(main_hwnd, WM_LBUTTONDOWN, 0, 0);
+        let dbl = make_msg(main_hwnd, WM_LBUTTONDBLCLK, 0, 0);
+        assert_eq!(
+            unsafe { classify_win32_msg((&raw const click).cast(), main_hwnd) },
+            Some(NativeSystemEvent::VideoClick)
+        );
+        assert_eq!(
+            unsafe { classify_win32_msg((&raw const dbl).cast(), main_hwnd) },
+            Some(NativeSystemEvent::VideoDoubleClick)
+        );
+    }
+
+    #[test]
+    fn display_keep_awake_is_refcounted_and_safe_on_over_release() {
+        let guard = DisplayKeepAwake::new();
+        assert!(!guard.is_active());
+        guard.release();
+        assert!(!guard.is_active());
+
+        guard.acquire();
+        guard.acquire();
+        assert!(guard.is_active());
+
+        guard.release();
+        assert!(guard.is_active());
+
+        guard.release();
+        assert!(!guard.is_active());
+    }
+}

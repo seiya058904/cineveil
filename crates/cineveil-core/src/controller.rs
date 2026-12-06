@@ -14,7 +14,7 @@ use crate::chapters::{Chapter, chapter_index_at, sanitize_chapters};
 use crate::controls::{ControlsState, HoldKeyOutcome};
 use crate::library::discover_sibling_subtitles;
 use crate::media::{MediaKind, is_non_file_uri, is_supported_playlist, media_kind_for_path};
-use crate::persistence::{CineveilDb, MAX_RECENT_ENTRIES, RecentEntry, now_unix_ms};
+use crate::persistence::{CineveilDb, MAX_RECENT_ENTRIES, MediaRecord, RecentEntry, now_unix_ms};
 use crate::playlist::parse_m3u_content;
 use crate::progress::{ProgressPolicy, ProgressTracker};
 use crate::queue::{
@@ -659,7 +659,35 @@ impl<B: PlaybackBackend> PlayerController<B> {
                     return;
                 }
                 if (self.duration_ms - duration_ms).abs() > 50 || self.duration_ms == 0 {
+                    let prev_dur = self.duration_ms;
                     self.duration_ms = duration_ms.max(0);
+                    if prev_dur == 0
+                        && self.duration_ms > 0
+                        && self.settings.show_recent
+                        && let Some(ref db) = self.db
+                        && let Some(current) = self.queue.current_item()
+                        && current.origin.is_none()
+                    {
+                        let mut rec = MediaRecord::minimal(
+                            current.media.location.clone(),
+                            current.media.media_kind,
+                        );
+                        rec.title = current.media.title.clone();
+                        rec.duration_ms = self.duration_ms;
+                        let entry = RecentEntry {
+                            id: QueueOrigin::entry_id_for(
+                                RecentKind::SingleMedia,
+                                &current.media.location,
+                            ),
+                            kind: RecentKind::SingleMedia,
+                            source_id: current.media.location.clone(),
+                            title: current.media.title.clone(),
+                            subtitle: current.media.subtitle_caption.clone(),
+                            last_played_unix_ms: now_unix_ms(),
+                            media_record: Some(rec),
+                        };
+                        let _ = db.upsert_recent_entry(&entry, None, MAX_RECENT_ENTRIES);
+                    }
                 }
             }
             BackendEvent::SeekableChanged {

@@ -1,5 +1,7 @@
 //! Typed JSON IPC contract between the embedded Cineveil frontend and the Rust core.
 
+use std::collections::HashMap;
+
 use cineveil_core::controller::{AppNotification, PlayerSnapshot};
 use cineveil_core::persistence::{MediaRecord, PlaylistRecord, RecentEntry};
 use cineveil_core::queue::QueueItem;
@@ -113,6 +115,7 @@ pub enum RustToUi {
         recent: Vec<RecentEntry>,
         library: Vec<MediaRecord>,
         playlists: Vec<PlaylistRecord>,
+        thumbs: HashMap<String, String>,
         initial_mode: String,
     },
     State {
@@ -131,6 +134,8 @@ pub enum RustToUi {
         library: Option<Vec<MediaRecord>>,
         #[serde(skip_serializing_if = "Option::is_none")]
         playlists: Option<Vec<PlaylistRecord>>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        thumbs: Option<HashMap<String, String>>,
     },
     WindowState {
         fullscreen: bool,

@@ -225,3 +225,33 @@ fn set_hkcu_named_sz(subkey: &str, name: &str, value: &str) -> Result<(), String
     }
     Ok(())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn resolve_data_dir_respects_portable_mode_and_screenshots_dir() {
+        let portable_dir = resolve_data_dir(true);
+        assert_eq!(
+            portable_dir.file_name().and_then(|n| n.to_str()),
+            Some("data")
+        );
+
+        let standard_dir = resolve_data_dir(false);
+        assert!(
+            standard_dir
+                .file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| n == "Cineveil" || n == "data")
+        );
+
+        let shots = resolve_screenshots_dir(&portable_dir);
+        assert!(
+            shots
+                .file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| n == "Cineveil" || n == "screenshots")
+        );
+    }
+}

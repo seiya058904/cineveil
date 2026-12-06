@@ -9,10 +9,22 @@
 | **Stage 0** | Source Archaeology & Behavioral Contracts | **Completed** | `4beb233` | Pinned Screenbox `872c85e1`, audited `rust-anything v5.1.1` & `fast-anything v1.6.0`, wrote 5 upstream docs + 11 contracts |
 | **Stage 1** | Technical Feasibility & Rendering Prototype | **Completed** | `387d6f3` | Proven `libmpv-2.dll` (`vo=gpu-next` + `d3d11va`) on H.264/HEVC 4K/AV1/HDR10/Unicode/corrupt + DirectComposition owned overlay @ 175% DPI, 0 dropped frames |
 | **Stage 2** | Typed Rust Core & Persistence Rebuild | **Completed** | `2813a55` | All 11 contracts implemented in `cineveil-core` + `PlaybackBackend` for `MpvEngine`; 41/41 tests passing (oracle, `proptest`, SQLite page-corruption salvage, live `libmpv` integration) |
-| **Stage 3** | Independent Cinematic UI & Interaction | **Completed** (pending commit) | *(next)* | Zero-dependency embedded HTML/CSS/JS cinema HUD (`cineveil://`), original Cineveil SVG identity, live 4K 175% DPI visual verification across 8 states (Home empty/recent, Cinema HUD, 4K subs+chapters, Queue drawer, Media Info, Settings, resize/fullscreen transitions: 0 dropped frames); caught & fixed telemetry modal IPC recursion and 6 visual polish defects |
-| **Stage 4** | Windows-First Daily Playback Workflows | In Progress (foundations wired) | — | Win32 pickers/HKCU associations/WM_APPCOMMAND/WM_POWERBROADCAST wired; next: bounded thumbnail cache, neighbor auto-enqueue, app icon, library virtualization, platform tests & `FEATURE_MATRIX.md` |
+| **Stage 3** | Independent Cinematic UI & Interaction | **Completed** | `a794085` | Zero-dependency embedded HTML/CSS/JS cinema HUD (`cineveil://`), original Cineveil SVG identity, live 4K 175% DPI visual verification across 8 states (0 dropped frames); caught & fixed telemetry modal IPC recursion and 6 visual polish defects |
+| **Stage 4** | Windows-First Daily Playback Workflows | **Completed** (pending commit) | *(next)* | Bounded on-disk LRU `ThumbnailCache` (`64 MiB` / `256` files) with lazy `libmpv` JPEG capture & `/thumb/<key>.jpg` protocol, single-file neighbor auto-enqueue, original 48×48 Cineveil window icon, incremental library pagination, recent duration badges, Win32/desktop/thumbnail unit tests (47/47 passing), `docs/FEATURE_MATRIX.md` |
 | **Stage 5** | Performance Optimization & Adversarial Audit | Pending | — | Multi-round reproducible benchmarks, memory/frame-time/seek latency, fault injection, Unicode/long paths, security audit |
 | **Stage 6** | Verified Windows x64 Portable Release | Pending | — | Self-contained portable ZIP + DLLs, SHA-256, clean-env launch check, third-party notices, CI workflow, user guide & real screenshots |
+
+## Stage 4 Verification Ledger
+
+- **Delivered Daily Workflows**:
+  - Bounded on-disk LRU thumbnail cache (`crates/cineveil-core/src/thumbnails.rs`: 64 MiB / 256 files, atomic staging commit, strict 16-char lowercase hex key validator blocking path traversal) + lazy GPU frame snapshot via `libmpv` (zero external FFmpeg runtime dependency) + `/thumb/<key>.jpg` same-origin protocol serving real video posters onto Home Recent/Library cards.
+  - Caught & fixed live WebView2 custom-scheme bug during visual verification: absolute `cineveil://localhost/thumb/...` failed to load on Windows WebView2; switching to same-origin `/thumb/{key}.jpg` + `onerror` graceful fallback rendered crisp live JPEG posters immediately (verified visually on `home_thumbs_v2_view.png`).
+  - Single-file neighboring folder auto-enqueue (`open_user_locations` -> `discover_neighboring_media` + Settings toggle), original programmatic 48×48 RGBA Cineveil titlebar/taskbar icon, incremental library pagination (`120` items/page), Recent duration persistence (`controller.rs`), per-user `HKCU` file associations, native Win32 dialogs (`GetOpenFileNameW`, `SHBrowseForFolderW` with `CoTaskMemFree`), `WM_APPCOMMAND` hardware media keys, `WM_POWERBROADCAST` suspend pause/flush, `WM_DISPLAYCHANGE` resync, Always-on-Top PiP, and explicit parity/deferred scope matrix (`docs/FEATURE_MATRIX.md`).
+- **Checks Executed**:
+  - `cargo fmt --all -- --check`: PASS
+  - `cargo clippy --workspace --all-targets -- -D warnings`: PASS (0 warnings)
+  - `cargo test --workspace`: PASS (47/47: `cineveil-core` 43, `cineveil-platform` 3, `cineveil-engine` live `libmpv` 1)
+  - Standalone crate check `cargo test -p cineveil-platform`: PASS (caught & added explicit `Win32_Security` feature in `Cargo.toml`)
 
 ## Stage 3 Verification Ledger
 
