@@ -81,6 +81,8 @@ pub struct RecentEntry {
     pub last_played_unix_ms: i64,
     pub media_record: Option<MediaRecord>,
     #[serde(default)]
+    pub duration_ms: i64,
+    #[serde(default)]
     pub resume_position_ms: i64,
 }
 
@@ -190,6 +192,7 @@ impl CineveilDb {
                 "title",
                 "subtitle",
                 "last_played",
+                "duration_ms",
             ],
         )?;
 
@@ -387,45 +390,29 @@ impl CineveilDb {
             )?;
         }
 
+        let dur_ms = entry
+            .duration_ms
+            .max(entry.media_record.as_ref().map_or(0, |r| r.duration_ms));
         tx.execute(
-            "INSERT OR REPLACE INTO recent_entries (id, kind, source_id, title, subtitle, last_played)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6);",
+            "INSERT INTO recent_entries (id, kind, source_id, title, subtitle, last_played, duration_ms)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+             ON CONFLICT(id) DO UPDATE SET
+               kind = excluded.kind,
+               source_id = excluded.source_id,
+               title = excluded.title,
+               subtitle = excluded.subtitle,
+               last_played = excluded.last_played,
+               duration_ms = CASE WHEN excluded.duration_ms > 0 THEN excluded.duration_ms ELSE recent_entries.duration_ms END;",
             params![
                 entry.id,
                 entry.kind as i32,
                 entry.source_id,
                 entry.title,
                 entry.subtitle,
-                entry.last_played_unix_ms
+                entry.last_played_unix_ms,
+                dur_ms,
             ],
         )?;
-
-        if let Some(ref rec) = entry.media_record {
-            tx.execute(
-                "INSERT INTO media_records
-                 (path, title, media_type, date_added, duration_ms, year, artist, album, genre, width, height, size_bytes)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)
-                 ON CONFLICT(path) DO UPDATE SET
-                   title = CASE WHEN excluded.title != '' THEN excluded.title ELSE media_records.title END,
-                   duration_ms = CASE WHEN excluded.duration_ms > 0 THEN excluded.duration_ms ELSE media_records.duration_ms END,
-                   width = CASE WHEN excluded.width > 0 THEN excluded.width ELSE media_records.width END,
-                   height = CASE WHEN excluded.height > 0 THEN excluded.height ELSE media_records.height END;",
-                params![
-                    rec.path,
-                    rec.title,
-                    rec.media_kind as i32,
-                    rec.date_added_unix_ms,
-                    rec.duration_ms,
-                    rec.year as i64,
-                    rec.artist,
-                    rec.album,
-                    rec.genre,
-                    rec.width as i64,
-                    rec.height as i64,
-                    rec.size_bytes as i64,
-                ],
-            )?;
-        }
 
         if max_entries > 0 {
             tx.execute(
@@ -492,6 +479,8 @@ impl CineveilDb {
                         size_bytes: row.get::<_, Option<i64>>(17).ok().flatten().unwrap_or(0)
                             as u64,
                     });
+                    let recent_dur = row.get::<_, Option<i64>>(19).ok().flatten().unwrap_or(0);
+                    let rec_dur = media_record.as_ref().map_or(0, |r| r.duration_ms);
                     Ok(RecentEntry {
                         id: row.get(0)?,
                         kind: RecentKind::from_i32(row.get(1)?),
@@ -500,6 +489,7 @@ impl CineveilDb {
                         subtitle: row.get(4)?,
                         last_played_unix_ms: row.get(5)?,
                         media_record,
+                        duration_ms: recent_dur.max(rec_dur),
                         resume_position_ms: row
                             .get::<_, Option<i64>>(18)
                             .ok()
@@ -954,7 +944,8 @@ CREATE TABLE IF NOT EXISTS recent_entries (
     source_id   TEXT    NOT NULL,
     title       TEXT    NOT NULL,
     subtitle    TEXT,
-    last_played INTEGER NOT NULL
+    last_played INTEGER NOT NULL,
+    duration_ms INTEGER NOT NULL DEFAULT 0
 );
 "#;
 
@@ -989,7 +980,7 @@ const SELECT_RECENT_WITH_METADATA_SQL: &str = r#"
 SELECT re.id, re.kind, re.source_id, re.title, re.subtitle, re.last_played,
        mr.path, mr.title, mr.media_type, mr.date_added, mr.duration_ms, mr.year,
        mr.artist, mr.album, mr.genre, mr.width, mr.height, mr.size_bytes,
-       pp.position_ms
+       pp.position_ms, re.duration_ms
 FROM recent_entries re
 LEFT JOIN media_records mr ON re.kind = ?1 AND mr.path = re.source_id
 LEFT JOIN playback_progress pp ON lower(pp.location) = lower(re.source_id)
@@ -1075,6 +1066,7 @@ mod tests {
                 subtitle: None,
                 last_played_unix_ms: 1_000 + i as i64,
                 media_record: None,
+                duration_ms: 0,
                 resume_position_ms: 0,
             };
             db.upsert_recent_entry(&entry, None, MAX_RECENT_ENTRIES)
@@ -1101,6 +1093,7 @@ mod tests {
             subtitle: None,
             last_played_unix_ms: 99_999,
             media_record: Some(dur_rec),
+            duration_ms: 5_400_000,
             resume_position_ms: 0,
         };
         db.upsert_recent_entry(&single_recent, None, MAX_RECENT_ENTRIES)
@@ -1108,10 +1101,7 @@ mod tests {
         let refreshed = db.load_recent_entries(5).unwrap();
         assert_eq!(refreshed[0].source_id, r"C:\Vid\a.mkv");
         assert_eq!(refreshed[0].resume_position_ms, 42_000);
-        assert_eq!(
-            refreshed[0].media_record.as_ref().map(|r| r.duration_ms),
-            Some(5_400_000)
-        );
+        assert_eq!(refreshed[0].duration_ms, 5_400_000);
     }
 
     #[test]

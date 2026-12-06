@@ -1,39 +1,91 @@
-/* Cineveil Frontend Controller — zero external frameworks, safe DOM-only rendering,
- * typed JSON IPC to Rust core, Screenbox-grade keyboard & scrubbing ergonomics.
+/* Cineveil Flagship Frontend Controller (v0.2.0)
+ * Zero external frameworks, strictly safe DOM APIs, dirty-checked rendering,
+ * accessible custom components (CvUI), and iOS-inspired interruptible playback UX.
  */
 (function () {
   "use strict";
 
+  const UI = window.CvUI;
   const SPEEDS = [0.25, 0.5, 0.75, 1.0, 1.25, 1.5, 2.0, 3.0, 4.0];
-  const ASPECTS = ["auto", "16:9", "16:10", "4:3", "2.35:1", "2.39:1", "1:1"];
+  const ASPECTS = [
+    ["auto", "Auto"],
+    ["16:9", "16:9"],
+    ["16:10", "16:10"],
+    ["4:3", "4:3"],
+    ["2.35:1", "2.35:1"],
+    ["2.39:1", "2.39:1"],
+    ["1:1", "1:1"],
+  ];
+
+  const DEFAULT_SETTINGS = {
+    volume: 100,
+    max_volume: 150,
+    muted: false,
+    repeat_mode: "none",
+    preferred_subtitle_languages: "zh,zho,chi,en,eng,English",
+    persist_playback_position: true,
+    auto_resume_playback: false,
+    show_remaining_time: true,
+    controls_hide_delay_secs: 3,
+    rewind_step_secs: 10,
+    forward_step_secs: 10,
+    show_recent: true,
+    enqueue_neighboring_files: false,
+    glass_mode: "full",
+    reduced_motion: false,
+    hwdec_mode: "auto_safe",
+    hdr_passthrough_hint: true,
+    keep_display_awake: true,
+    library_folders: [],
+    screenshot_dir: null,
+  };
 
   const state = {
-    mode: "home", // "home" | "player"
-    homeTab: "recent", // "recent" | "library" | "playlists"
+    mode: "home",
+    homeTab: "recent",
+    libraryFilter: "all", // "all" | "video" | "music"
+    librarySort: "title", // "title" | "modified" | "size"
+    libraryScanning: false,
+    libraryLimit: 120,
+    settingsTab: "appearance",
+    associationsRegistered: false,
     snapshot: null,
     queue: [],
     recent: [],
     library: [],
     playlists: [],
     thumbs: {},
-    libraryLimit: 120,
     settings: null,
     telemetry: null,
     isFullscreen: false,
     isPip: false,
     showRemaining: true,
-    activePopover: null,
     queueOpen: false,
-    modalKind: null, // null | "info" | "settings" | "url" | "save_playlist"
+    modalKind: null, // null | "info" | "settings" | "url" | "save_playlist" | "rename_playlist" | "shortcuts"
+    contextOpen: false,
     draggingScrub: false,
+    preDragPosMs: 0,
     scrubRatio: 0,
+    lastLiveSeekAt: 0,
     osdTimer: null,
     spaceHeldDownAt: null,
     spaceHoldTimer: null,
     spaceBoostActive: false,
     speedBeforeHold: 1.0,
     searchQuery: "",
+    // Structural render caches (zero DOM thrashing during playback/scrub!)
+    sigChapters: "",
+    sigSubTracks: "",
+    sigAudioTracks: "",
+    sigSpeed: "",
+    sigAspect: "",
+    sigQueue: "",
+    dragQueueFrom: null,
   };
+
+  let volumeSliderCtrl = null;
+  let libFilterCtrl = null;
+  let libSortCtrl = null;
 
   function post(cmd) {
     if (window.ipc && typeof window.ipc.postMessage === "function") {
@@ -56,115 +108,16 @@
     return `${String(m).padStart(2, "0")}:${String(s).padStart(2, "0")}`;
   }
 
-  function showOsd(text, persistent) {
-    const pill = el("osdPill");
-    pill.textContent = text;
-    pill.classList.add("visible");
-    if (state.osdTimer) {
-      clearTimeout(state.osdTimer);
-      state.osdTimer = null;
+  function fmtBytes(bytes) {
+    if (!bytes || bytes <= 0) return "";
+    const units = ["B", "KB", "MB", "GB"];
+    let val = bytes;
+    let idx = 0;
+    while (val >= 1024 && idx < units.length - 1) {
+      val /= 1024;
+      idx++;
     }
-    if (!persistent) {
-      state.osdTimer = setTimeout(() => {
-        pill.classList.remove("visible");
-      }, 1350);
-    }
-  }
-
-  function hideOsd() {
-    el("osdPill").classList.remove("visible");
-    if (state.osdTimer) {
-      clearTimeout(state.osdTimer);
-      state.osdTimer = null;
-    }
-  }
-
-  function pushToast(message, opts) {
-    const stack = el("toastStack");
-    const node = document.createElement("div");
-    node.className = "toast" + (opts && opts.error ? " error" : "");
-
-    const msg = document.createElement("span");
-    msg.textContent = message;
-    msg.style.flex = "1";
-    node.appendChild(msg);
-
-    if (opts && opts.actionLabel && typeof opts.onAction === "function") {
-      const btn = document.createElement("button");
-      btn.type = "button";
-      btn.className = "toast-action";
-      btn.textContent = opts.actionLabel;
-      btn.addEventListener("click", () => {
-        opts.onAction();
-        node.remove();
-      });
-      node.appendChild(btn);
-    }
-
-    stack.appendChild(node);
-    const ttl = (opts && opts.ttlMs) || 5500;
-    setTimeout(() => {
-      if (node.isConnected) node.remove();
-    }, ttl);
-  }
-
-  function setMode(mode) {
-    state.mode = mode;
-    el("app").setAttribute("data-mode", mode);
-    if (mode === "home") {
-      el("homeShell").classList.remove("hidden");
-      el("playerStage").classList.add("hidden");
-      closePopovers();
-      setQueueOpen(false);
-    } else {
-      el("homeShell").classList.add("hidden");
-      el("playerStage").classList.remove("hidden");
-    }
-    post({ type: "set_view_mode", mode });
-    renderMiniBar();
-  }
-
-  function syncOverlayBlocker() {
-    const blocked =
-      state.mode === "home" ||
-      state.activePopover !== null ||
-      state.queueOpen ||
-      state.modalKind !== null ||
-      state.draggingScrub;
-    post({ type: "set_hud_blocked", blocked });
-  }
-
-  function closePopovers() {
-    for (const id of [
-      "popoverVolume",
-      "popoverSpeed",
-      "popoverSubtitles",
-      "popoverAudio",
-      "popoverMore",
-    ]) {
-      el(id).classList.add("hidden");
-    }
-    state.activePopover = null;
-    syncOverlayBlocker();
-  }
-
-  function togglePopover(id) {
-    if (state.activePopover === id) {
-      closePopovers();
-      return;
-    }
-    closePopovers();
-    el(id).classList.remove("hidden");
-    state.activePopover = id;
-    syncOverlayBlocker();
-  }
-
-  function setQueueOpen(open) {
-    state.queueOpen = open;
-    el("queueDrawer").classList.toggle("hidden", !open);
-    el("playerStage").classList.toggle("queue-open", open);
-    el("btnQueue").classList.toggle("active-soft", open);
-    syncOverlayBlocker();
+    return `${val.toFixed(val >= 100 || idx === 0 ? 0 : 1)} ${units[idx]}`;
   }
 
   function shortLocationMeta(rawPath) {
@@ -186,517 +139,147 @@
     return parent || ext || file;
   }
 
-  function closeModal() {
-    state.modalKind = null;
-    el("modalBackdrop").classList.add("hidden");
-    el("modalContent").textContent = "";
+  function folderBasename(rawPath) {
+    const clean = String(rawPath || "").replace(/[\\/]+$/, "");
+    const parts = clean.split(/[\\/]/).filter(Boolean);
+    return parts[parts.length - 1] || clean;
+  }
+
+  function showOsd(text, opts) {
+    const pill = el("osdPill");
+    const persistent = Boolean(opts && opts.persistent);
+    pill.textContent = text;
+    pill.classList.toggle("boost", Boolean(opts && opts.boost));
+    pill.classList.add("visible");
+    if (state.osdTimer) {
+      clearTimeout(state.osdTimer);
+      state.osdTimer = null;
+    }
+    if (!persistent) {
+      state.osdTimer = setTimeout(() => {
+        pill.classList.remove("visible", "boost");
+      }, 1350);
+    }
+  }
+
+  function hideOsd() {
+    el("osdPill").classList.remove("visible", "boost");
+    if (state.osdTimer) {
+      clearTimeout(state.osdTimer);
+      state.osdTimer = null;
+    }
+  }
+
+  function pushToast(message, opts) {
+    const stack = el("toastStack");
+    const node = document.createElement("div");
+    let cls = "toast";
+    if (opts && opts.error) cls += " error";
+    else if (opts && opts.resume) cls += " resume";
+    node.className = cls;
+
+    const dot = document.createElement("span");
+    dot.className = "toast-dot";
+    node.appendChild(dot);
+
+    const msg = document.createElement("span");
+    msg.textContent = message;
+    msg.style.flex = "1";
+    node.appendChild(msg);
+
+    if (opts && opts.actionLabel && typeof opts.onAction === "function") {
+      const btn = document.createElement("button");
+      btn.type = "button";
+      btn.className = "toast-action";
+      btn.textContent = opts.actionLabel;
+      btn.addEventListener("click", () => {
+        opts.onAction();
+        node.remove();
+      });
+      node.appendChild(btn);
+    }
+
+    const dismiss = document.createElement("button");
+    dismiss.type = "button";
+    dismiss.className = "toast-dismiss";
+    dismiss.setAttribute("aria-label", "Dismiss notification");
+    dismiss.appendChild(UI.svgIcon("close"));
+    dismiss.addEventListener("click", () => node.remove());
+    node.appendChild(dismiss);
+
+    stack.appendChild(node);
+    const ttl = (opts && opts.ttlMs) || 5200;
+    setTimeout(() => {
+      if (node.isConnected) node.remove();
+    }, ttl);
+  }
+
+  function syncOverlayBlocker() {
+    const blocked =
+      state.mode === "home" ||
+      UI.PopoverManager.isOpen() ||
+      state.queueOpen ||
+      state.modalKind !== null ||
+      state.contextOpen ||
+      state.draggingScrub;
+    post({ type: "set_hud_blocked", blocked });
+  }
+
+  function setMode(mode) {
+    state.mode = mode;
+    el("app").setAttribute("data-mode", mode);
+    UI.PopoverManager.close(false);
+    UI.ContextMenu.close();
+    UI.TooltipManager.hide();
+    if (mode === "home") {
+      el("homeShell").classList.remove("is-hidden");
+      el("playerStage").classList.add("hidden");
+      setQueueOpen(false);
+      post({ type: "set_pointer_over_controls", over: false });
+    } else {
+      el("homeShell").classList.add("is-hidden");
+      el("playerStage").classList.remove("hidden");
+    }
+    post({ type: "set_view_mode", mode });
+    renderMiniBar();
     syncOverlayBlocker();
   }
 
-  function applyVisualSettings(settings) {
-    if (!settings) return;
-    document.documentElement.setAttribute("data-glass", settings.glass_mode || "full");
-    document.documentElement.setAttribute(
-      "data-reduced-motion",
-      settings.reduced_motion ? "true" : "false"
-    );
-    state.showRemaining = settings.show_remaining_time !== false;
-    const volSlider = el("volumeSlider");
-    if (volSlider) volSlider.max = String(settings.max_volume || 150);
+  function setQueueOpen(open) {
+    state.queueOpen = Boolean(open);
+    el("queueDrawer").classList.toggle("is-closed", !state.queueOpen);
+    el("playerStage").classList.toggle("queue-open", state.queueOpen);
+    el("btnQueue").classList.toggle("active-soft", state.queueOpen);
+    el("btnQueue").setAttribute("aria-expanded", state.queueOpen ? "true" : "false");
+    if (state.queueOpen) {
+      UI.PopoverManager.close(false);
+    }
+    syncOverlayBlocker();
   }
 
-  // ---- Renderers (strictly safe DOM APIs, zero HTML string injection) ----
-
-  function renderPlayer() {
-    const s = state.snapshot;
-    if (!s) return;
-
-    const playing = s.state === "playing";
-    el("iconCenterPlay").style.display = playing ? "none" : "block";
-    el("iconCenterPause").style.display = playing ? "block" : "none";
-    el("btnCenterPlay").setAttribute("aria-label", playing ? "Pause" : "Play");
-
-    el("mediaTitle").textContent = s.current_title || "Cineveil";
-    el("bufferingPill").classList.toggle("hidden", !s.buffering);
-    if (s.buffering) {
-      el("bufferingPill").textContent = `Buffering ${s.buffering_percent}%`;
-    }
-
-    const hasError = s.state === "error" && Boolean(s.last_error);
-    el("playerErrorCard").classList.toggle("hidden", !hasError);
-    if (hasError) {
-      el("playerErrorMsg").textContent = s.last_error;
-    }
-
-    // Auto-hide class synced from Rust ControlsState
-    el("playerStage").classList.toggle("controls-hidden", Boolean(s.controls_hidden) && !hasError);
-
-    // Scrubber & Timestamps
-    const dur = Math.max(0, s.duration_ms || 0);
-    const pos = state.draggingScrub ? Math.round(state.scrubRatio * dur) : Math.max(0, s.position_ms || 0);
-    const pct = dur > 0 ? Math.min(100, Math.max(0, (pos / dur) * 100)) : 0;
-    el("timeElapsed").textContent = fmtTime(pos);
-    el("timeRemaining").textContent = state.showRemaining
-      ? `-${fmtTime(Math.max(0, dur - pos))}`
-      : fmtTime(dur);
-    el("scrubberFill").style.width = `${pct.toFixed(3)}%`;
-    el("scrubberThumb").style.left = `${pct.toFixed(3)}%`;
-    el("scrubberWrap").setAttribute("aria-valuenow", String(Math.round(pct)));
-
-    // Chapters tick marks
-    const ticks = el("chapterTicks");
-    ticks.textContent = "";
-    if (dur > 0 && Array.isArray(s.chapters) && s.chapters.length > 0) {
-      for (const ch of s.chapters) {
-        if (ch.start_ms > 0 && ch.start_ms < dur) {
-          const t = document.createElement("div");
-          t.className = "chapter-tick";
-          t.style.left = `${((ch.start_ms / dur) * 100).toFixed(3)}%`;
-          ticks.appendChild(t);
-        }
-      }
-    }
-
-    // Volume / Speed / Aspect / Delays
-    el("volumeSlider").value = String(s.volume);
-    el("volumeLabel").textContent = s.muted ? "Muted" : `${s.volume}%`;
-    el("btnVolume").classList.toggle("active-soft", s.muted);
-    el("btnPopMute").textContent = s.muted ? "Unmute" : "Mute";
-
-    const speedTxt = Number.isInteger(s.speed) ? `${s.speed}×` : `${s.speed}×`;
-    el("btnSpeed").textContent = speedTxt;
-    el("btnSpeed").classList.toggle("active-amber", Math.abs(s.speed - 1.0) > 0.01);
-    el("aspectLabel").textContent = s.aspect_ratio === "auto" ? "Auto" : s.aspect_ratio;
-    el("subDelayLabel").textContent = `${s.subtitle_delay_ms >= 0 ? "+" : ""}${s.subtitle_delay_ms} ms`;
-    el("audioDelayLabel").textContent = `${s.audio_delay_ms >= 0 ? "+" : ""}${s.audio_delay_ms} ms`;
-
-    // Prev / Next availability
-    el("btnPrevTrack").disabled = !s.can_previous;
-    el("btnPrevTrack").style.opacity = s.can_previous ? "1" : "0.38";
-    el("btnNextTrack").disabled = !s.can_next;
-    el("btnNextTrack").style.opacity = s.can_next ? "1" : "0.38";
-
-    // Subtitles & Audio tracks
-    const subTracks = (s.tracks || []).filter((t) => t.kind === "subtitle");
-    const audioTracks = (s.tracks || []).filter((t) => t.kind === "audio");
-    const subActive = subTracks.some((t) => t.selected);
-    el("btnSubtitles").classList.toggle("active-amber", subActive);
-
-    renderTrackMenu("subtitleList", subTracks, true, (id) => {
-      post({ type: "set_subtitle_track", track_id: id });
-      closePopovers();
-    });
-    renderTrackMenu("audioList", audioTracks, false, (id) => {
-      post({ type: "set_audio_track", track_id: id });
-      closePopovers();
-    });
-    renderSpeedMenu(s.speed);
-
-    // HDR badge
-    const isHdr = Boolean(state.telemetry && state.telemetry.is_hdr);
-    el("hdrPill").classList.toggle("hidden", !isHdr);
-    el("btnPip").classList.toggle("active-amber", state.isPip);
-
-    renderMiniBar();
-    renderQueueDrawer();
+  function closeModal() {
+    UI.closeAnySelect(false);
+    state.modalKind = null;
+    el("modalBackdrop").classList.add("is-closed");
+    el("modalCard").classList.remove("wide");
+    el("modalCard").textContent = "";
+    UI.FocusTrap.deactivate();
+    syncOverlayBlocker();
   }
 
-  function renderMiniBar() {
-    const s = state.snapshot;
-    const bar = el("miniReturnBar");
-    const active = state.mode === "home" && s && s.state !== "idle" && Boolean(s.current_title);
-    bar.classList.toggle("hidden", !active);
-    if (active) {
-      el("miniTitle").textContent = s.current_title;
-    }
-  }
-
-  function renderTrackMenu(containerId, tracks, allowOff, onSelect) {
-    const box = el(containerId);
-    box.textContent = "";
-    if (allowOff) {
-      const noneSelected = !tracks.some((t) => t.selected);
-      const offBtn = document.createElement("button");
-      offBtn.type = "button";
-      offBtn.className = "menu-row" + (noneSelected ? " selected" : "");
-      offBtn.textContent = "Off";
-      offBtn.addEventListener("click", () => onSelect(null));
-      box.appendChild(offBtn);
-    }
-    if (tracks.length === 0) {
-      const empty = document.createElement("div");
-      empty.style.padding = "8px 10px";
-      empty.style.color = "var(--cv-ink-subtle)";
-      empty.style.fontSize = "12.5px";
-      empty.textContent = "No tracks found";
-      box.appendChild(empty);
-      return;
-    }
-    for (const tr of tracks) {
-      const row = document.createElement("button");
-      row.type = "button";
-      row.className = "menu-row" + (tr.selected ? " selected" : "");
-      const label = document.createElement("span");
-      const parts = [];
-      if (tr.title) parts.push(tr.title);
-      if (tr.language) parts.push(tr.language.toUpperCase());
-      if (parts.length === 0) parts.push(`Track ${tr.id}`);
-      if (tr.external) parts.push("External");
-      label.textContent = parts.join(" · ");
-      row.appendChild(label);
-      if (tr.codec) {
-        const tag = document.createElement("span");
-        tag.style.fontSize = "11px";
-        tag.style.color = "var(--cv-ink-subtle)";
-        tag.textContent = tr.codec;
-        row.appendChild(tag);
-      }
-      row.addEventListener("click", () => onSelect(tr.id));
-      box.appendChild(row);
-    }
-  }
-
-  function renderSpeedMenu(currentSpeed) {
-    const box = el("speedList");
-    box.textContent = "";
-    for (const sp of SPEEDS) {
-      const row = document.createElement("button");
-      row.type = "button";
-      row.className = "menu-row" + (Math.abs(currentSpeed - sp) < 0.02 ? " selected" : "");
-      row.textContent = sp === 1.0 ? "1× (Normal)" : `${sp}×`;
-      row.addEventListener("click", () => {
-        post({ type: "set_speed", speed: sp });
-        showOsd(`Speed ${sp}×`);
-        closePopovers();
-      });
-      box.appendChild(row);
-    }
-  }
-
-  function renderQueueDrawer() {
-    const s = state.snapshot;
-    if (s) {
-      el("btnQueueShuffle").classList.toggle("active-amber", s.shuffle);
-      const repLabels = { none: "Repeat Off", list: "Repeat All", track: "Repeat One" };
-      el("btnQueueRepeat").textContent = repLabels[s.repeat_mode] || "Repeat Off";
-    }
-    const list = el("queueList");
-    list.textContent = "";
-    if (!state.queue || state.queue.length === 0) {
-      const empty = document.createElement("div");
-      empty.style.padding = "24px 14px";
-      empty.style.color = "var(--cv-ink-subtle)";
-      empty.style.textAlign = "center";
-      empty.textContent = "Queue is empty";
-      list.appendChild(empty);
-      return;
-    }
-    state.queue.forEach((item, idx) => {
-      const row = document.createElement("div");
-      row.className = "queue-item" + (s && s.current_index === idx ? " active" : "");
-
-      const btn = document.createElement("button");
-      btn.type = "button";
-      btn.className = "queue-item-btn";
-      const title = document.createElement("div");
-      title.className = "queue-item-title";
-      title.textContent = item.media.title || item.media.location;
-      btn.appendChild(title);
-      btn.addEventListener("click", () => post({ type: "play_queue_index", index: idx }));
-      row.appendChild(btn);
-
-      const rm = document.createElement("button");
-      rm.type = "button";
-      rm.className = "queue-item-remove";
-      rm.setAttribute("aria-label", "Remove from queue");
-      rm.textContent = "×";
-      rm.addEventListener("click", () => post({ type: "remove_queue_slot", slot_id: item.slot_id }));
-      row.appendChild(rm);
-
-      list.appendChild(row);
-    });
-  }
-
-  function renderHome() {
-    const container = el("homeContent");
-    container.textContent = "";
-
-    const tabTitles = { recent: "Recent", library: "Library", playlists: "Playlists" };
-    el("homeTabTitle").textContent = tabTitles[state.homeTab] || "Recent";
-    document.querySelectorAll(".nav-item[data-tab]").forEach((btn) => {
-      btn.setAttribute("aria-current", btn.dataset.tab === state.homeTab ? "page" : "false");
-    });
-
-    const query = state.searchQuery.trim().toLowerCase();
-
-    if (state.homeTab === "recent") {
-      const items = (state.recent || []).filter(
-        (r) => !query || r.title.toLowerCase().includes(query) || r.source_id.toLowerCase().includes(query)
-      );
-      if (items.length === 0) {
-        container.appendChild(
-          buildEmptyState(
-            "Ready for your next screening",
-            "Drop a video, audio file, or folder anywhere in this window, or pick a file to begin."
-          )
-        );
-        return;
-      }
-      const bar = document.createElement("div");
-      bar.className = "section-bar";
-      const h = document.createElement("h2");
-      h.className = "section-heading";
-      h.textContent = "Recently played";
-      const clearBtn = document.createElement("button");
-      clearBtn.type = "button";
-      clearBtn.className = "btn-ghost";
-      clearBtn.textContent = "Clear history";
-      clearBtn.addEventListener("click", () => post({ type: "clear_recent" }));
-      bar.append(h, clearBtn);
-      container.appendChild(bar);
-
-      const grid = document.createElement("div");
-      grid.className = "media-grid";
-      for (const entry of items) {
-        const tile = document.createElement("button");
-        tile.type = "button";
-        tile.className = "media-tile";
-        tile.title = entry.source_id;
-        const poster = document.createElement("div");
-        poster.className = "tile-poster";
-        const thumbUrl = state.thumbs && state.thumbs[entry.source_id];
-        if (thumbUrl) {
-          const img = document.createElement("img");
-          img.src = thumbUrl;
-          img.alt = "";
-          img.loading = "lazy";
-          img.decoding = "async";
-          img.addEventListener("error", () => {
-            img.remove();
-            if (!poster.textContent) poster.prepend("▶");
-          });
-          poster.appendChild(img);
-        } else {
-          poster.textContent = "▶";
-        }
-        if (entry.media_record && entry.media_record.duration_ms > 0) {
-          const b = document.createElement("span");
-          b.className = "tile-badge tabular";
-          b.textContent = fmtTime(entry.media_record.duration_ms);
-          poster.appendChild(b);
-          if (entry.media_record.resume_position_ms > 0) {
-            const pWrap = document.createElement("div");
-            pWrap.className = "tile-progress";
-            const pFill = document.createElement("div");
-            pFill.className = "tile-progress-fill";
-            const pct = Math.min(
-              100,
-              Math.max(2, (entry.media_record.resume_position_ms / entry.media_record.duration_ms) * 100)
-            );
-            pFill.style.width = `${pct.toFixed(1)}%`;
-            pWrap.appendChild(pFill);
-            poster.appendChild(pWrap);
-          }
-        }
-        const meta = document.createElement("div");
-        meta.className = "tile-meta";
-        const t = document.createElement("div");
-        t.className = "tile-title";
-        t.textContent = entry.title;
-        const sub = document.createElement("div");
-        sub.className = "tile-sub";
-        sub.textContent = entry.subtitle || shortLocationMeta(entry.source_id);
-        meta.append(t, sub);
-        tile.append(poster, meta);
-        tile.addEventListener("click", () => {
-          post({ type: "open_locations", locations: [entry.source_id], start_index: 0 });
-        });
-        grid.appendChild(tile);
-      }
-      container.appendChild(grid);
-    } else if (state.homeTab === "library") {
-      const bar = document.createElement("div");
-      bar.className = "section-bar";
-      const h = document.createElement("h2");
-      h.className = "section-heading";
-      h.textContent = `Indexed media (${(state.library || []).length})`;
-      const actions = document.createElement("div");
-      actions.style.display = "flex";
-      actions.style.gap = "8px";
-      const addBtn = document.createElement("button");
-      addBtn.type = "button";
-      addBtn.className = "btn-secondary";
-      addBtn.textContent = "Add folder";
-      addBtn.addEventListener("click", () => post({ type: "pick_library_folder" }));
-      const rescanBtn = document.createElement("button");
-      rescanBtn.type = "button";
-      rescanBtn.className = "btn-ghost";
-      rescanBtn.textContent = "Rescan";
-      rescanBtn.addEventListener("click", () => post({ type: "rescan_library" }));
-      actions.append(addBtn, rescanBtn);
-      bar.append(h, actions);
-      container.appendChild(bar);
-
-      const items = (state.library || []).filter(
-        (m) => !query || m.title.toLowerCase().includes(query) || m.path.toLowerCase().includes(query)
-      );
-      if (items.length === 0) {
-        container.appendChild(
-          buildEmptyState(
-            "No library folders scanned yet",
-            "Add a Videos or Movies folder to index your local files on demand without background services."
-          )
-        );
-        return;
-      }
-      const grid = document.createElement("div");
-      grid.className = "media-grid";
-      const visibleCount = Math.min(items.length, state.libraryLimit);
-      for (const rec of items.slice(0, visibleCount)) {
-        const tile = document.createElement("button");
-        tile.type = "button";
-        tile.className = "media-tile";
-        tile.title = rec.path;
-        const poster = document.createElement("div");
-        poster.className = "tile-poster";
-        const thumbUrl = state.thumbs && state.thumbs[rec.path];
-        if (thumbUrl && rec.media_kind !== "music") {
-          const img = document.createElement("img");
-          img.src = thumbUrl;
-          img.alt = "";
-          img.loading = "lazy";
-          img.decoding = "async";
-          img.addEventListener("error", () => {
-            img.remove();
-            if (!poster.textContent) poster.prepend("▶");
-          });
-          poster.appendChild(img);
-        } else {
-          poster.textContent = rec.media_kind === "music" ? "♪" : "▶";
-        }
-        const meta = document.createElement("div");
-        meta.className = "tile-meta";
-        const t = document.createElement("div");
-        t.className = "tile-title";
-        t.textContent = rec.title;
-        const sub = document.createElement("div");
-        sub.className = "tile-sub";
-        sub.textContent = shortLocationMeta(rec.path);
-        meta.append(t, sub);
-        tile.append(poster, meta);
-        tile.addEventListener("click", () => {
-          post({ type: "open_locations", locations: [rec.path], start_index: 0 });
-        });
-        grid.appendChild(tile);
-      }
-      container.appendChild(grid);
-      if (items.length > visibleCount) {
-        const moreWrap = document.createElement("div");
-        moreWrap.style.display = "flex";
-        moreWrap.style.justifyContent = "center";
-        moreWrap.style.padding = "18px 0 8px";
-        const moreBtn = document.createElement("button");
-        moreBtn.type = "button";
-        moreBtn.className = "btn-secondary";
-        moreBtn.textContent = `Show more (${items.length - visibleCount} remaining)`;
-        moreBtn.addEventListener("click", () => {
-          state.libraryLimit += 120;
-          renderHome();
-        });
-        moreWrap.appendChild(moreBtn);
-        container.appendChild(moreWrap);
-      }
-    } else if (state.homeTab === "playlists") {
-      const items = (state.playlists || []).filter(
-        (p) => !query || p.display_name.toLowerCase().includes(query)
-      );
-      if (items.length === 0) {
-        container.appendChild(
-          buildEmptyState(
-            "No saved playlists yet",
-            "Open files into the Play Queue and click Save to keep durable playlists protected across upgrades."
-          )
-        );
-        return;
-      }
-      const grid = document.createElement("div");
-      grid.className = "media-grid";
-      for (const pl of items) {
-        const tile = document.createElement("div");
-        tile.className = "media-tile";
-        const body = document.createElement("button");
-        body.type = "button";
-        body.style.width = "100%";
-        body.style.textAlign = "left";
-        const poster = document.createElement("div");
-        poster.className = "tile-poster";
-        poster.textContent = `${pl.items.length} items`;
-        const meta = document.createElement("div");
-        meta.className = "tile-meta";
-        const t = document.createElement("div");
-        t.className = "tile-title";
-        t.textContent = pl.display_name;
-        const sub = document.createElement("div");
-        sub.className = "tile-sub";
-        sub.textContent = "Click to play queue";
-        meta.append(t, sub);
-        body.append(poster, meta);
-        body.addEventListener("click", () => post({ type: "play_saved_playlist", id: pl.id }));
-
-        const delRow = document.createElement("div");
-        delRow.style.padding = "0 10px 10px";
-        delRow.style.display = "flex";
-        delRow.style.justifyContent = "flex-end";
-        const delBtn = document.createElement("button");
-        delBtn.type = "button";
-        delBtn.className = "btn-ghost";
-        delBtn.textContent = "Delete";
-        delBtn.addEventListener("click", () => post({ type: "delete_playlist", id: pl.id }));
-        delRow.appendChild(delBtn);
-
-        tile.append(body, delRow);
-        grid.appendChild(tile);
-      }
-      container.appendChild(grid);
-    }
-  }
-
-  function buildEmptyState(heading, copy) {
-    const box = document.createElement("div");
-    box.className = "empty-stage";
-    const h = document.createElement("h2");
-    h.textContent = heading;
-    const p = document.createElement("p");
-    p.textContent = copy;
-    const actions = document.createElement("div");
-    actions.className = "empty-actions";
-
-    const b1 = document.createElement("button");
-    b1.type = "button";
-    b1.className = "btn-primary";
-    b1.textContent = "Open media file";
-    b1.addEventListener("click", () => post({ type: "pick_files" }));
-
-    const b2 = document.createElement("button");
-    b2.type = "button";
-    b2.className = "btn-secondary";
-    b2.textContent = "Open stream URL";
-    b2.addEventListener("click", () => openUrlModal());
-
-    actions.append(b1, b2);
-    box.append(h, p, actions);
-    return box;
-  }
-
-  // ---- Modals ----
-
-  function openModal(kind, buildFn) {
-    closePopovers();
+  function openModal(kind, opts, buildFn) {
+    const returnEl = document.activeElement;
+    UI.PopoverManager.close(false);
+    UI.ContextMenu.close();
+    UI.closeAnySelect(false);
+    UI.TooltipManager.hide();
     state.modalKind = kind;
-    const content = el("modalContent");
-    content.textContent = "";
-    buildFn(content);
-    el("modalBackdrop").classList.remove("hidden");
+    const card = el("modalCard");
+    card.classList.toggle("wide", Boolean(opts && opts.wide));
+    card.textContent = "";
+    buildFn(card);
+    el("modalBackdrop").classList.remove("is-closed");
+    UI.FocusTrap.activate(card, returnEl);
     syncOverlayBlocker();
   }
 
@@ -709,11 +292,1095 @@
     x.type = "button";
     x.className = "chip";
     x.setAttribute("aria-label", "Close dialog");
-    x.textContent = "×";
+    x.appendChild(UI.svgIcon("close"));
     x.addEventListener("click", closeModal);
     hdr.append(h, x);
     return hdr;
   }
+
+  function applyVisualSettings(settings) {
+    if (!settings) return;
+    document.documentElement.setAttribute("data-glass", settings.glass_mode || "full");
+    document.documentElement.setAttribute(
+      "data-reduced-motion",
+      settings.reduced_motion ? "true" : "false"
+    );
+    state.showRemaining = settings.show_remaining_time !== false;
+    const rew = settings.rewind_step_secs || 10;
+    const fwd = settings.forward_step_secs || 10;
+    const rewNode = el("rewindStepText");
+    const fwdNode = el("forwardStepText");
+    if (rewNode) rewNode.textContent = String(rew);
+    if (fwdNode) fwdNode.textContent = String(fwd);
+    el("btnRewind10").setAttribute("aria-label", `Rewind ${rew} seconds`);
+    el("btnRewind10").setAttribute("data-tooltip", `Rewind ${rew}s (J / Left)`);
+    el("btnForward10").setAttribute("aria-label", `Forward ${fwd} seconds`);
+    el("btnForward10").setAttribute("data-tooltip", `Forward ${fwd}s (L / Right)`);
+    if (volumeSliderCtrl) {
+      volumeSliderCtrl.setRange(0, settings.max_volume || 150);
+    }
+  }
+
+  // ---- Dirty-Checked Player Rendering (Zero DOM Destruction on Ticks!) ----
+
+  function renderVolumeIcons(vol, muted) {
+    const mute = Boolean(muted || vol <= 0);
+    const low = !mute && vol < 50;
+    const high = !mute && vol >= 50;
+    el("iconVolHigh").classList.toggle("hidden", !high);
+    el("iconVolLow").classList.toggle("hidden", !low);
+    el("iconVolMute").classList.toggle("hidden", !mute);
+
+    const popMute = el("btnPopMute");
+    popMute.classList.toggle("muted", Boolean(muted));
+    popMute.textContent = "";
+    popMute.appendChild(UI.svgIcon(mute ? "volumeMute" : low ? "volumeLow" : "volumeHigh"));
+    popMute.setAttribute("aria-label", muted ? "Unmute" : "Mute");
+  }
+
+  function renderPlaybackTick() {
+    const s = state.snapshot;
+    if (!s) return;
+
+    const playing = s.state === "playing";
+    const hasError = s.state === "error" && Boolean(s.last_error);
+    const isIdle = s.state === "idle";
+
+    // Dual-layer Play / Pause crossfade
+    el("iconCenterPlay").classList.toggle("glyph-hidden", playing);
+    el("iconCenterPause").classList.toggle("glyph-hidden", !playing);
+    el("btnCenterPlay").setAttribute("aria-label", playing ? "Pause" : "Play");
+
+    // Hide center orbs cleanly when error card or idle state is displayed (DEF-P0-03!)
+    el("centerCluster").classList.toggle("hidden", hasError || isIdle);
+    el("playerErrorCard").classList.toggle("hidden", !hasError);
+    if (hasError) {
+      el("playerErrorFile").textContent = s.current_title || s.current_location || "";
+      el("playerErrorMsg").textContent = s.last_error;
+    }
+
+    el("mediaTitle").textContent = s.current_title || "Cineveil";
+    const curChap =
+      s.current_chapter_index !== null &&
+      s.current_chapter_index !== undefined &&
+      Array.isArray(s.chapters) &&
+      s.chapters[s.current_chapter_index]
+        ? s.chapters[s.current_chapter_index].title
+        : "";
+    const chapSub = el("mediaChapterSub");
+    chapSub.textContent = curChap;
+    chapSub.classList.toggle("hidden", !curChap);
+
+    el("bufferingPill").classList.toggle("hidden", !s.buffering);
+    if (s.buffering) {
+      el("bufferingText").textContent = `Buffering ${s.buffering_percent}%`;
+    }
+
+    // Auto-hide class synced from Rust ControlsState
+    const hideHud = Boolean(s.controls_hidden) && !hasError;
+    el("playerStage").classList.toggle("controls-hidden", hideHud);
+    if (hideHud) UI.TooltipManager.hide();
+
+    // Scrubber & Timestamps
+    const dur = Math.max(0, s.duration_ms || 0);
+    const isLive = dur === 0 && !s.seekable && (s.state === "playing" || s.state === "buffering");
+    const pos = state.draggingScrub ? Math.round(state.scrubRatio * dur) : Math.max(0, s.position_ms || 0);
+    const pct = dur > 0 ? Math.min(100, Math.max(0, (pos / dur) * 100)) : 0;
+
+    el("timeElapsed").textContent = fmtTime(pos);
+    el("liveStreamBadge").classList.toggle("hidden", !isLive);
+    el("timeRemaining").classList.toggle("hidden", isLive);
+    el("timeRemaining").textContent = state.showRemaining
+      ? `-${fmtTime(Math.max(0, dur - pos))}`
+      : fmtTime(dur);
+
+    el("scrubberWrap").classList.toggle("non-seekable", dur <= 0 || isLive);
+    el("scrubberFill").style.width = `${pct.toFixed(3)}%`;
+    el("scrubberThumb").style.left = `${pct.toFixed(3)}%`;
+    el("scrubberWrap").setAttribute("aria-valuenow", String(Math.round(pct)));
+    el("scrubberWrap").setAttribute("aria-valuetext", `${fmtTime(pos)} of ${fmtTime(dur)}`);
+
+    // Fullscreen & PiP states
+    el("playerStage").setAttribute("data-pip", state.isPip ? "true" : "false");
+    el("iconFsEnter").classList.toggle("hidden", state.isFullscreen);
+    el("iconFsExit").classList.toggle("hidden", !state.isFullscreen);
+    el("labelFullscreenTop").textContent = state.isFullscreen ? "Exit" : "Fullscreen";
+    el("moreFullscreenLabel").textContent = state.isFullscreen ? "Exit fullscreen" : "Enter fullscreen";
+    el("btnPip").classList.toggle("active-amber", state.isPip);
+
+    // Volume / Speed / Sync labels
+    if (volumeSliderCtrl) {
+      volumeSliderCtrl.setRange(0, s.max_volume || 150);
+      volumeSliderCtrl.setValue(s.volume);
+      volumeSliderCtrl.setMuted(s.muted);
+    }
+    el("volumeLabel").textContent = s.muted ? "Muted" : `${s.volume}%`;
+    el("volBoostNote").classList.toggle("hidden", s.volume <= 100);
+    el("btnVolume").classList.toggle("active-soft", s.muted);
+    renderVolumeIcons(s.volume, s.muted);
+
+    const speedNum = Number(s.speed || 1.0);
+    const speedDisplay = Number.isInteger(speedNum) ? `${speedNum}×` : `${Number(speedNum.toFixed(2))}×`;
+    el("btnSpeed").textContent = speedDisplay;
+    el("btnSpeed").classList.toggle("active-amber", Math.abs(speedNum - 1.0) > 0.01);
+    el("speedReadout").textContent = `${speedNum.toFixed(2)}×`;
+    el("btnSpeedReset").classList.toggle("hidden", Math.abs(speedNum - 1.0) < 0.01);
+
+    el("aspectLabel").textContent = s.aspect_ratio === "auto" ? "Auto" : s.aspect_ratio;
+    el("subDelayLabel").textContent = `${s.subtitle_delay_ms >= 0 ? "+" : ""}${s.subtitle_delay_ms} ms`;
+    el("btnSubDelayReset").classList.toggle("hidden", s.subtitle_delay_ms === 0);
+    el("audioDelayLabel").textContent = `${s.audio_delay_ms >= 0 ? "+" : ""}${s.audio_delay_ms} ms`;
+    el("btnAudioDelayReset").classList.toggle("hidden", s.audio_delay_ms === 0);
+
+    el("btnPrevTrack").disabled = !s.can_previous;
+    el("btnNextTrack").disabled = !s.can_next;
+
+    const isHdr = Boolean(state.telemetry && state.telemetry.is_hdr);
+    el("hdrPill").classList.toggle("hidden", !isHdr);
+
+    // Structural sections updated ONLY when their signature changes
+    renderChaptersIfChanged(s);
+    renderTrackMenusIfChanged(s);
+    renderSpeedMenuIfChanged(speedNum);
+    renderAspectGridIfChanged(s.aspect_ratio || "auto");
+    renderQueueDrawerIfChanged(s);
+    renderMiniBar();
+  }
+
+  function renderChaptersIfChanged(s) {
+    const dur = Math.max(0, s.duration_ms || 0);
+    const chaps = Array.isArray(s.chapters) ? s.chapters : [];
+    const sig = `${dur}|${s.current_chapter_index}|` + chaps.map((c) => `${c.start_ms}:${c.title}`).join("|");
+    if (sig === state.sigChapters) return;
+    state.sigChapters = sig;
+
+    const ticks = el("chapterTicks");
+    ticks.textContent = "";
+    if (dur > 0 && chaps.length > 0) {
+      for (const ch of chaps) {
+        if (ch.start_ms > 0 && ch.start_ms < dur) {
+          const t = document.createElement("div");
+          t.className = "chapter-tick";
+          t.style.left = `${((ch.start_ms / dur) * 100).toFixed(3)}%`;
+          ticks.appendChild(t);
+        }
+      }
+    }
+
+    const btnMoreCh = el("btnMoreChapters");
+    const panel = el("moreChaptersPanel");
+    btnMoreCh.classList.toggle("hidden", chaps.length === 0);
+    el("chaptersCountBadge").textContent = String(chaps.length);
+    panel.textContent = "";
+    if (chaps.length === 0) {
+      panel.classList.add("hidden");
+      return;
+    }
+    chaps.forEach((ch, idx) => {
+      const row = document.createElement("button");
+      row.type = "button";
+      row.className = "menu-row" + (s.current_chapter_index === idx ? " selected" : "");
+      const lead = document.createElement("span");
+      lead.className = "menu-row-lead";
+      const lbl = document.createElement("span");
+      lbl.textContent = ch.title || `Chapter ${idx + 1}`;
+      lead.appendChild(lbl);
+      const ts = document.createElement("span");
+      ts.className = "tabular";
+      ts.style.fontSize = "11.5px";
+      ts.style.color = "var(--cv-ink-muted)";
+      ts.textContent = fmtTime(ch.start_ms);
+      row.append(lead, ts);
+      row.addEventListener("click", () => {
+        post({ type: "jump_to_chapter", index: idx });
+        UI.PopoverManager.close(false);
+      });
+      panel.appendChild(row);
+    });
+  }
+
+  function renderTrackMenusIfChanged(s) {
+    const subTracks = (s.tracks || []).filter((t) => t.kind === "subtitle");
+    const audioTracks = (s.tracks || []).filter((t) => t.kind === "audio");
+    const subActive = subTracks.some((t) => t.selected);
+    el("btnSubtitles").classList.toggle("active-amber", subActive);
+
+    const subSig = subTracks.map((t) => `${t.id}:${t.selected}:${t.title}:${t.language}:${t.codec}:${t.external}`).join("|");
+    if (subSig !== state.sigSubTracks) {
+      state.sigSubTracks = subSig;
+      buildTrackList("subtitleList", subTracks, true, (id) => {
+        post({ type: "set_subtitle_track", track_id: id });
+        UI.PopoverManager.close(true);
+      });
+    }
+
+    const audSig = audioTracks.map((t) => `${t.id}:${t.selected}:${t.title}:${t.language}:${t.codec}`).join("|");
+    if (audSig !== state.sigAudioTracks) {
+      state.sigAudioTracks = audSig;
+      buildTrackList("audioList", audioTracks, false, (id) => {
+        post({ type: "set_audio_track", track_id: id });
+        UI.PopoverManager.close(true);
+      });
+    }
+  }
+
+  function buildTrackList(containerId, tracks, allowOff, onSelect) {
+    const box = el(containerId);
+    box.textContent = "";
+    if (allowOff) {
+      const noneSelected = !tracks.some((t) => t.selected);
+      const offBtn = document.createElement("button");
+      offBtn.type = "button";
+      offBtn.className = "menu-row" + (noneSelected ? " selected" : "");
+      const lead = document.createElement("span");
+      lead.className = "menu-row-lead";
+      const lbl = document.createElement("span");
+      lbl.textContent = "Off";
+      lead.appendChild(lbl);
+      offBtn.appendChild(lead);
+      if (noneSelected) offBtn.appendChild(UI.svgIcon("check", "cv-select-check"));
+      offBtn.addEventListener("click", () => onSelect(null));
+      box.appendChild(offBtn);
+    }
+    if (tracks.length === 0) {
+      const empty = document.createElement("div");
+      empty.className = "menu-empty";
+      empty.textContent = allowOff ? "No subtitle tracks detected" : "No audio tracks detected";
+      box.appendChild(empty);
+      return;
+    }
+    for (const tr of tracks) {
+      const row = document.createElement("button");
+      row.type = "button";
+      row.className = "menu-row" + (tr.selected ? " selected" : "");
+      const lead = document.createElement("span");
+      lead.className = "menu-row-lead";
+      const label = document.createElement("span");
+      const parts = [];
+      if (tr.title) parts.push(tr.title);
+      if (tr.language) parts.push(tr.language.toUpperCase());
+      if (parts.length === 0) parts.push(`Track ${tr.id}`);
+      label.textContent = parts.join(" · ");
+      lead.appendChild(label);
+      row.appendChild(lead);
+
+      const trail = document.createElement("span");
+      trail.className = "menu-row-trail";
+      if (tr.external) {
+        const ext = document.createElement("span");
+        ext.className = "cv-badge";
+        ext.textContent = "EXT";
+        trail.appendChild(ext);
+      }
+      if (tr.codec) {
+        const tag = document.createElement("span");
+        tag.className = "cv-badge";
+        tag.textContent = tr.codec.toUpperCase();
+        trail.appendChild(tag);
+      }
+      if (tr.selected) trail.appendChild(UI.svgIcon("check", "cv-select-check"));
+      row.appendChild(trail);
+
+      row.addEventListener("click", () => onSelect(tr.id));
+      box.appendChild(row);
+    }
+  }
+
+  function renderSpeedMenuIfChanged(currentSpeed) {
+    const sig = currentSpeed.toFixed(2);
+    if (sig === state.sigSpeed) return;
+    state.sigSpeed = sig;
+    const box = el("speedList");
+    box.textContent = "";
+    for (const sp of SPEEDS) {
+      const selected = Math.abs(currentSpeed - sp) < 0.02;
+      const row = document.createElement("button");
+      row.type = "button";
+      row.className = "menu-row" + (selected ? " selected" : "");
+      const lead = document.createElement("span");
+      lead.className = "menu-row-lead";
+      const lbl = document.createElement("span");
+      lbl.textContent = sp === 1.0 ? "1× · Normal" : `${sp}×`;
+      lead.appendChild(lbl);
+      row.appendChild(lead);
+      if (selected) row.appendChild(UI.svgIcon("check", "cv-select-check"));
+      row.addEventListener("click", () => {
+        post({ type: "set_speed", speed: sp });
+        showOsd(`Speed ${sp}×`);
+        UI.PopoverManager.close(true);
+      });
+      box.appendChild(row);
+    }
+  }
+
+  function renderAspectGridIfChanged(currentAspect) {
+    if (currentAspect === state.sigAspect) return;
+    state.sigAspect = currentAspect;
+    const grid = el("aspectGrid");
+    grid.textContent = "";
+    for (const [val, label] of ASPECTS) {
+      const btn = document.createElement("button");
+      btn.type = "button";
+      btn.className = "aspect-pill" + (currentAspect === val ? " selected" : "");
+      btn.textContent = label;
+      btn.addEventListener("click", () => {
+        post({ type: "set_aspect_ratio", aspect: val });
+        showOsd(`Aspect ${label}`);
+      });
+      grid.appendChild(btn);
+    }
+  }
+
+  function renderQueueDrawerIfChanged(s) {
+    const items = state.queue || [];
+    const sig =
+      `${s ? s.current_index : -1}|${s ? s.shuffle : false}|${s ? s.repeat_mode : "none"}|` +
+      items.map((q) => `${q.slot_id}:${q.media.title}`).join("|");
+    if (sig === state.sigQueue) return;
+    state.sigQueue = sig;
+
+    el("queueCountBadge").textContent = String(items.length);
+    if (s) {
+      const shBtn = el("btnQueueShuffle");
+      shBtn.classList.toggle("active-amber", Boolean(s.shuffle));
+      shBtn.setAttribute("aria-pressed", s.shuffle ? "true" : "false");
+      const repLabels = { none: "Repeat: Off", list: "Repeat: All", track: "Repeat: One" };
+      const repBtn = el("btnQueueRepeat");
+      repBtn.textContent = repLabels[s.repeat_mode] || "Repeat: Off";
+      repBtn.classList.toggle("active-amber", s.repeat_mode && s.repeat_mode !== "none");
+    }
+    el("btnQueueSavePlaylist").disabled = items.length === 0;
+    el("btnQueueClear").disabled = items.length === 0;
+
+    const list = el("queueList");
+    list.textContent = "";
+    if (items.length === 0) {
+      const empty = document.createElement("div");
+      empty.className = "menu-empty";
+      empty.style.textAlign = "center";
+      empty.style.padding = "32px 16px";
+      empty.textContent = "Your play queue is empty. Click Add or drop files into the window.";
+      list.appendChild(empty);
+      return;
+    }
+
+    items.forEach((item, idx) => {
+      const active = Boolean(s && s.current_index === idx);
+      const row = document.createElement("div");
+      row.className = "queue-item" + (active ? " active" : "");
+      row.draggable = true;
+
+      row.addEventListener("dragstart", (e) => {
+        state.dragQueueFrom = idx;
+        if (e.dataTransfer) e.dataTransfer.effectAllowed = "move";
+      });
+      row.addEventListener("dragover", (e) => {
+        e.preventDefault();
+        row.classList.add("drag-over");
+      });
+      row.addEventListener("dragleave", () => row.classList.remove("drag-over"));
+      row.addEventListener("drop", (e) => {
+        e.preventDefault();
+        row.classList.remove("drag-over");
+        if (state.dragQueueFrom !== null && state.dragQueueFrom !== idx) {
+          post({ type: "move_queue_item", from: state.dragQueueFrom, to: idx });
+        }
+        state.dragQueueFrom = null;
+      });
+      row.addEventListener("dragend", () => {
+        state.dragQueueFrom = null;
+        row.classList.remove("drag-over");
+      });
+
+      const num = document.createElement("span");
+      num.className = "queue-idx tabular";
+      if (active) {
+        num.appendChild(UI.svgIcon("play"));
+        num.querySelector("svg").style.width = "12px";
+        num.querySelector("svg").style.height = "12px";
+      } else {
+        num.textContent = String(idx + 1);
+      }
+
+      const btn = document.createElement("button");
+      btn.type = "button";
+      btn.className = "queue-item-btn";
+      const title = document.createElement("div");
+      title.className = "queue-item-title";
+      title.textContent = item.media.title || item.media.location;
+      const sub = document.createElement("div");
+      sub.className = "queue-item-sub";
+      sub.textContent = shortLocationMeta(item.media.location);
+      btn.append(title, sub);
+      btn.addEventListener("click", () => post({ type: "play_queue_index", index: idx }));
+
+      const actions = document.createElement("div");
+      actions.className = "queue-item-actions";
+
+      const up = document.createElement("button");
+      up.type = "button";
+      up.className = "queue-act-btn";
+      up.disabled = idx === 0;
+      up.setAttribute("aria-label", "Move up");
+      up.appendChild(UI.svgIcon("arrowUp"));
+      up.addEventListener("click", () => post({ type: "move_queue_item", from: idx, to: idx - 1 }));
+
+      const down = document.createElement("button");
+      down.type = "button";
+      down.className = "queue-act-btn";
+      down.disabled = idx === items.length - 1;
+      down.setAttribute("aria-label", "Move down");
+      down.appendChild(UI.svgIcon("arrowDown"));
+      down.addEventListener("click", () => post({ type: "move_queue_item", from: idx, to: idx + 1 }));
+
+      const rm = document.createElement("button");
+      rm.type = "button";
+      rm.className = "queue-act-btn rm";
+      rm.setAttribute("aria-label", "Remove from queue");
+      rm.appendChild(UI.svgIcon("close"));
+      rm.addEventListener("click", () => post({ type: "remove_queue_slot", slot_id: item.slot_id }));
+
+      actions.append(up, down, rm);
+      row.append(num, btn, actions);
+
+      row.addEventListener("contextmenu", (e) => {
+        e.preventDefault();
+        UI.ContextMenu.open(e.clientX, e.clientY, [
+          { icon: "play", label: "Play now", onSelect: () => post({ type: "play_queue_index", index: idx }) },
+          {
+            icon: "arrowUp",
+            label: "Move up",
+            disabled: idx === 0,
+            onSelect: () => post({ type: "move_queue_item", from: idx, to: idx - 1 }),
+          },
+          {
+            icon: "arrowDown",
+            label: "Move down",
+            disabled: idx === items.length - 1,
+            onSelect: () => post({ type: "move_queue_item", from: idx, to: idx + 1 }),
+          },
+          { separator: true },
+          {
+            icon: "external",
+            label: "Reveal in Explorer",
+            onSelect: () => post({ type: "reveal_in_explorer", path: item.media.location }),
+          },
+          {
+            icon: "trash",
+            label: "Remove from queue",
+            danger: true,
+            onSelect: () => post({ type: "remove_queue_slot", slot_id: item.slot_id }),
+          },
+        ]);
+      });
+
+      list.appendChild(row);
+    });
+  }
+
+  function renderMiniBar() {
+    const s = state.snapshot;
+    const bar = el("miniReturnBar");
+    const active = state.mode === "home" && s && s.state !== "idle" && Boolean(s.current_title);
+    bar.classList.toggle("hidden", !active);
+    if (!active) return;
+
+    const playing = s.state === "playing";
+    el("iconMiniPlay").classList.toggle("hidden", playing);
+    el("iconMiniPause").classList.toggle("hidden", !playing);
+    el("btnMiniToggle").setAttribute("aria-label", playing ? "Pause" : "Play");
+    el("miniTitle").textContent = s.current_title;
+    const dur = Math.max(0, s.duration_ms || 0);
+    const pos = Math.max(0, s.position_ms || 0);
+    el("miniTime").textContent = dur > 0 ? `${fmtTime(pos)} / ${fmtTime(dur)}` : fmtTime(pos);
+    const pct = dur > 0 ? Math.min(100, Math.max(0, (pos / dur) * 100)) : 0;
+    el("miniProgressFill").style.width = `${pct.toFixed(2)}%`;
+    el("btnMiniPrev").disabled = !s.can_previous;
+    el("btnMiniNext").disabled = !s.can_next;
+  }
+
+  // ---- Home Workspace Rendering (Recent / Library / Playlists) ----
+
+  function syncNavCounts() {
+    el("navCountRecent").textContent = String((state.recent || []).length);
+    el("navCountLibrary").textContent = String((state.library || []).length);
+    el("navCountPlaylists").textContent = String((state.playlists || []).length);
+  }
+
+  function buildEmptyState(cfg) {
+    const box = document.createElement("div");
+    box.className = "empty-stage";
+    const ring = document.createElement("div");
+    ring.className = "empty-icon-ring";
+    ring.appendChild(UI.svgIcon(cfg.icon || "film"));
+    const h = document.createElement("h2");
+    h.textContent = cfg.heading;
+    const p = document.createElement("p");
+    p.textContent = cfg.copy;
+    const actions = document.createElement("div");
+    actions.className = "empty-actions";
+
+    for (const act of cfg.actions || []) {
+      const btn = document.createElement("button");
+      btn.type = "button";
+      btn.className = act.primary ? "btn-primary" : "btn-secondary";
+      if (act.icon) btn.appendChild(UI.svgIcon(act.icon));
+      const lbl = document.createElement("span");
+      lbl.textContent = act.label;
+      btn.appendChild(lbl);
+      btn.addEventListener("click", act.onClick);
+      actions.appendChild(btn);
+    }
+
+    box.append(ring, h, p, actions);
+    return box;
+  }
+
+  function buildSearchEmpty(query) {
+    return buildEmptyState({
+      icon: "search",
+      heading: `No matches for "${query}"`,
+      copy: "Try a shorter keyword or clear the search filter to browse your full screening room.",
+      actions: [
+        {
+          label: "Clear search",
+          primary: true,
+          onClick: () => {
+            state.searchQuery = "";
+            el("searchInput").value = "";
+            el("btnSearchClear").classList.add("hidden");
+            renderHome();
+          },
+        },
+      ],
+    });
+  }
+
+  function buildMediaTile(opts) {
+    const tile = document.createElement("div");
+    tile.className = "media-tile";
+
+    const clickBtn = document.createElement("button");
+    clickBtn.type = "button";
+    clickBtn.className = "media-tile-click";
+    clickBtn.setAttribute("aria-label", `Play ${opts.title}`);
+    clickBtn.addEventListener("click", opts.onPlay);
+
+    const poster = document.createElement("div");
+    poster.className = "tile-poster";
+    if (opts.thumbUrl && !opts.isAudio) {
+      const img = document.createElement("img");
+      img.src = opts.thumbUrl;
+      img.alt = "";
+      img.loading = "lazy";
+      img.decoding = "async";
+      img.addEventListener("error", () => {
+        img.remove();
+        poster.prepend(UI.svgIcon(opts.isAudio ? "music" : "film", "tile-poster-fallback"));
+      });
+      poster.appendChild(img);
+    } else {
+      poster.appendChild(UI.svgIcon(opts.isAudio ? "music" : "film", "tile-poster-fallback"));
+    }
+
+    const hoverOverlay = document.createElement("div");
+    hoverOverlay.className = "tile-play-hover";
+    const playOrb = document.createElement("span");
+    playOrb.className = "tile-play-orb";
+    playOrb.appendChild(UI.svgIcon("play"));
+    hoverOverlay.appendChild(playOrb);
+    poster.appendChild(hoverOverlay);
+
+    if (opts.durationMs > 0) {
+      const badge = document.createElement("span");
+      badge.className = "tile-badge tabular";
+      badge.textContent = fmtTime(opts.durationMs);
+      poster.appendChild(badge);
+    }
+
+    if (opts.resumeMs > 0 && opts.durationMs > 0) {
+      const pWrap = document.createElement("div");
+      pWrap.className = "tile-progress";
+      const pFill = document.createElement("div");
+      pFill.className = "tile-progress-fill";
+      const pct = Math.min(100, Math.max(3, (opts.resumeMs / opts.durationMs) * 100));
+      pFill.style.width = `${pct.toFixed(1)}%`;
+      pWrap.appendChild(pFill);
+      poster.appendChild(pWrap);
+    }
+
+    clickBtn.appendChild(poster);
+
+    const meta = document.createElement("div");
+    meta.className = "tile-meta";
+    const textCol = document.createElement("div");
+    textCol.className = "tile-meta-text";
+    const titleNode = document.createElement("div");
+    titleNode.className = "tile-title";
+    titleNode.textContent = opts.title;
+    const subNode = document.createElement("div");
+    subNode.className = "tile-sub";
+    subNode.textContent = opts.subtitle;
+    textCol.append(titleNode, subNode);
+
+    const menuBtn = document.createElement("button");
+    menuBtn.type = "button";
+    menuBtn.className = "tile-menu-btn";
+    menuBtn.setAttribute("aria-label", `More actions for ${opts.title}`);
+    menuBtn.appendChild(UI.svgIcon("more"));
+    menuBtn.addEventListener("click", (e) => {
+      e.stopPropagation();
+      const r = menuBtn.getBoundingClientRect();
+      UI.ContextMenu.open(r.left, r.bottom + 4, opts.contextItems);
+    });
+
+    meta.append(textCol, menuBtn);
+    tile.append(clickBtn, meta);
+
+    tile.addEventListener("contextmenu", (e) => {
+      e.preventDefault();
+      UI.ContextMenu.open(e.clientX, e.clientY, opts.contextItems);
+    });
+
+    return tile;
+  }
+
+  function renderHome() {
+    syncNavCounts();
+    const container = el("homeContent");
+    container.textContent = "";
+
+    const tabTitles = { recent: "Recent", library: "Library", playlists: "Playlists" };
+    el("homeTabTitle").textContent = tabTitles[state.homeTab] || "Recent";
+    document.querySelectorAll(".nav-item[data-tab]").forEach((btn) => {
+      btn.setAttribute("aria-current", btn.dataset.tab === state.homeTab ? "page" : "false");
+    });
+
+    const query = state.searchQuery.trim().toLowerCase();
+
+    if (state.homeTab === "recent") {
+      const allRecent = state.recent || [];
+      const items = allRecent.filter(
+        (r) => !query || r.title.toLowerCase().includes(query) || r.source_id.toLowerCase().includes(query)
+      );
+      if (allRecent.length === 0) {
+        container.appendChild(
+          buildEmptyState({
+            icon: "film",
+            heading: "Ready for your next screening",
+            copy: "Drop any video, audio file, playlist, or folder onto this window, or choose a file to start watching.",
+            actions: [
+              { label: "Open media file", icon: "folder", primary: true, onClick: () => post({ type: "pick_files" }) },
+              { label: "Open stream URL", icon: "link", primary: false, onClick: openUrlModal },
+            ],
+          })
+        );
+        return;
+      }
+      if (items.length === 0) {
+        container.appendChild(buildSearchEmpty(state.searchQuery.trim()));
+        return;
+      }
+
+      const bar = document.createElement("div");
+      bar.className = "section-bar";
+      const h = document.createElement("h2");
+      h.className = "section-heading";
+      h.textContent = "Recently played";
+      const clearBtn = document.createElement("button");
+      clearBtn.type = "button";
+      clearBtn.className = "btn-ghost danger";
+      clearBtn.textContent = "Clear history";
+      clearBtn.addEventListener("click", () => post({ type: "clear_recent" }));
+      bar.append(h, clearBtn);
+      container.appendChild(bar);
+
+      const grid = document.createElement("div");
+      grid.className = "media-grid";
+      for (const entry of items) {
+        const durMs = entry.duration_ms || (entry.media_record ? entry.media_record.duration_ms || 0 : 0);
+        const resumeMs = entry.resume_position_ms || 0;
+        const isAudio = entry.media_record && entry.media_record.media_kind === "music";
+        const isUrl = /^[a-zA-Z]+:\/\//.test(entry.source_id);
+        let subtitle = entry.subtitle || shortLocationMeta(entry.source_id);
+        if (resumeMs > 0 && durMs > 0) {
+          subtitle = `Resume ${fmtTime(resumeMs)} · ${subtitle}`;
+        }
+        grid.appendChild(
+          buildMediaTile({
+            title: entry.title,
+            subtitle,
+            thumbUrl: state.thumbs && state.thumbs[entry.source_id],
+            durationMs: durMs,
+            resumeMs,
+            isAudio,
+            onPlay: () => post({ type: "open_locations", locations: [entry.source_id], start_index: 0 }),
+            contextItems: [
+              {
+                icon: "play",
+                label: "Play",
+                onSelect: () => post({ type: "open_locations", locations: [entry.source_id], start_index: 0 }),
+              },
+              {
+                icon: "plus",
+                label: "Add to play queue",
+                onSelect: () => post({ type: "enqueue_locations", locations: [entry.source_id] }),
+              },
+              { separator: true },
+              {
+                icon: "external",
+                label: "Reveal in Explorer",
+                disabled: isUrl,
+                onSelect: () => post({ type: "reveal_in_explorer", path: entry.source_id }),
+              },
+              {
+                icon: "trash",
+                label: "Remove from recent",
+                danger: true,
+                onSelect: () => post({ type: "remove_recent_entry", id: entry.id }),
+              },
+            ],
+          })
+        );
+      }
+      container.appendChild(grid);
+    } else if (state.homeTab === "library") {
+      const folders = (state.settings && state.settings.library_folders) || [];
+
+      const bar = document.createElement("div");
+      bar.className = "section-bar";
+      const h = document.createElement("h2");
+      h.className = "section-heading";
+      h.textContent = "Local media folders";
+      if (state.libraryScanning) {
+        const badge = document.createElement("span");
+        badge.className = "cv-badge amber";
+        badge.textContent = "Scanning...";
+        h.appendChild(badge);
+      }
+
+      const actions = document.createElement("div");
+      actions.style.display = "flex";
+      actions.style.gap = "8px";
+      const addBtn = document.createElement("button");
+      addBtn.type = "button";
+      addBtn.className = "btn-secondary";
+      addBtn.append(UI.svgIcon("plus"), document.createTextNode("Add folder"));
+      addBtn.addEventListener("click", () => post({ type: "pick_library_folder" }));
+      actions.appendChild(addBtn);
+
+      if (state.libraryScanning) {
+        const cancelBtn = document.createElement("button");
+        cancelBtn.type = "button";
+        cancelBtn.className = "btn-ghost danger";
+        cancelBtn.textContent = "Cancel scan";
+        cancelBtn.addEventListener("click", () => post({ type: "cancel_library_scan" }));
+        actions.appendChild(cancelBtn);
+      } else if (folders.length > 0) {
+        const rescanBtn = document.createElement("button");
+        rescanBtn.type = "button";
+        rescanBtn.className = "btn-ghost";
+        rescanBtn.append(UI.svgIcon("refresh"), document.createTextNode("Rescan"));
+        rescanBtn.addEventListener("click", () => post({ type: "rescan_library" }));
+        actions.appendChild(rescanBtn);
+      }
+      bar.append(h, actions);
+      container.appendChild(bar);
+
+      if (folders.length > 0) {
+        const chipBar = document.createElement("div");
+        chipBar.className = "folder-chips";
+        for (const f of folders) {
+          const chip = document.createElement("span");
+          chip.className = "folder-chip";
+          chip.setAttribute("data-tooltip", f);
+          const lbl = document.createElement("span");
+          lbl.textContent = folderBasename(f);
+          const rm = document.createElement("button");
+          rm.type = "button";
+          rm.className = "folder-chip-rm";
+          rm.setAttribute("aria-label", `Remove folder ${folderBasename(f)}`);
+          rm.appendChild(UI.svgIcon("close"));
+          rm.addEventListener("click", () => post({ type: "remove_library_folder", path: f }));
+          chip.append(lbl, rm);
+          chipBar.appendChild(chip);
+        }
+        container.appendChild(chipBar);
+      }
+
+      const allLib = state.library || [];
+      if (allLib.length === 0) {
+        container.appendChild(
+          buildEmptyState({
+            icon: "folder",
+            heading: "No library folders indexed yet",
+            copy: "Add a Movies or Videos folder to index your local collection on demand—zero background services.",
+            actions: [
+              {
+                label: "Add media folder",
+                icon: "folder",
+                primary: true,
+                onClick: () => post({ type: "pick_library_folder" }),
+              },
+              {
+                label: "Open single file",
+                icon: "file",
+                primary: false,
+                onClick: () => post({ type: "pick_files" }),
+              },
+            ],
+          })
+        );
+        return;
+      }
+
+      // Filter & Sort bar (using accessible CvSegmented & CvSelect!)
+      const ctrlBar = document.createElement("div");
+      ctrlBar.className = "library-controls-bar";
+      libFilterCtrl = UI.createSegmented({
+        ariaLabel: "Filter media type",
+        value: state.libraryFilter,
+        options: [
+          { value: "all", label: "All" },
+          { value: "video", label: "Videos" },
+          { value: "music", label: "Audio" },
+        ],
+        onChange: (v) => {
+          state.libraryFilter = v;
+          state.libraryLimit = 120;
+          renderHome();
+        },
+      });
+      libSortCtrl = UI.createSelect({
+        ariaLabel: "Sort library",
+        value: state.librarySort,
+        defaultValue: "title",
+        options: [
+          { value: "title", label: "Sort: Title (A–Z)" },
+          { value: "modified", label: "Sort: Recently modified" },
+          { value: "size", label: "Sort: Largest first" },
+        ],
+        onChange: (v) => {
+          state.librarySort = v;
+          renderHome();
+        },
+      });
+      ctrlBar.append(libFilterCtrl.el, libSortCtrl.el);
+      container.appendChild(ctrlBar);
+
+      let items = allLib.filter((m) => {
+        if (state.libraryFilter !== "all" && m.media_kind !== state.libraryFilter) return false;
+        if (query && !m.title.toLowerCase().includes(query) && !m.path.toLowerCase().includes(query)) {
+          return false;
+        }
+        return true;
+      });
+
+      if (items.length === 0) {
+        container.appendChild(
+          query
+            ? buildSearchEmpty(state.searchQuery.trim())
+            : buildEmptyState({
+                icon: "film",
+                heading: "No items match this filter",
+                copy: "Switch back to All to see every indexed media file.",
+                actions: [
+                  {
+                    label: "Show all",
+                    primary: true,
+                    onClick: () => {
+                      state.libraryFilter = "all";
+                      renderHome();
+                    },
+                  },
+                ],
+              })
+        );
+        return;
+      }
+
+      items = items.slice().sort((a, b) => {
+        if (state.librarySort === "modified") return (b.date_added_unix_ms || 0) - (a.date_added_unix_ms || 0);
+        if (state.librarySort === "size") return (b.size_bytes || 0) - (a.size_bytes || 0);
+        return a.title.localeCompare(b.title);
+      });
+
+      const grid = document.createElement("div");
+      grid.className = "media-grid";
+      const visibleCount = Math.min(items.length, state.libraryLimit);
+      for (const rec of items.slice(0, visibleCount)) {
+        const sizeStr = fmtBytes(rec.size_bytes);
+        const locMeta = shortLocationMeta(rec.path);
+        grid.appendChild(
+          buildMediaTile({
+            title: rec.title,
+            subtitle: sizeStr ? `${locMeta} · ${sizeStr}` : locMeta,
+            thumbUrl: state.thumbs && state.thumbs[rec.path],
+            durationMs: rec.duration_ms || 0,
+            resumeMs: 0,
+            isAudio: rec.media_kind === "music",
+            onPlay: () => post({ type: "open_locations", locations: [rec.path], start_index: 0 }),
+            contextItems: [
+              {
+                icon: "play",
+                label: "Play",
+                onSelect: () => post({ type: "open_locations", locations: [rec.path], start_index: 0 }),
+              },
+              {
+                icon: "plus",
+                label: "Add to play queue",
+                onSelect: () => post({ type: "enqueue_locations", locations: [rec.path] }),
+              },
+              { separator: true },
+              {
+                icon: "external",
+                label: "Reveal in Explorer",
+                onSelect: () => post({ type: "reveal_in_explorer", path: rec.path }),
+              },
+            ],
+          })
+        );
+      }
+      container.appendChild(grid);
+
+      if (items.length > visibleCount) {
+        const moreWrap = document.createElement("div");
+        moreWrap.style.display = "flex";
+        moreWrap.style.justifyContent = "center";
+        moreWrap.style.padding = "12px 0";
+        const moreBtn = document.createElement("button");
+        moreBtn.type = "button";
+        moreBtn.className = "btn-secondary";
+        moreBtn.textContent = `Show more (${items.length - visibleCount} remaining)`;
+        moreBtn.addEventListener("click", () => {
+          state.libraryLimit += 120;
+          renderHome();
+        });
+        moreWrap.appendChild(moreBtn);
+        container.appendChild(moreWrap);
+      }
+    } else if (state.homeTab === "playlists") {
+      const allPl = state.playlists || [];
+      const items = allPl.filter((p) => !query || p.display_name.toLowerCase().includes(query));
+      if (allPl.length === 0) {
+        container.appendChild(
+          buildEmptyState({
+            icon: "playlist",
+            heading: "No saved playlists yet",
+            copy: "Open files into your Play Queue and click Save to keep durable playlists protected across database upgrades.",
+            actions: [
+              { label: "Open media files", icon: "folder", primary: true, onClick: () => post({ type: "pick_files" }) },
+            ],
+          })
+        );
+        return;
+      }
+      if (items.length === 0) {
+        container.appendChild(buildSearchEmpty(state.searchQuery.trim()));
+        return;
+      }
+
+      const grid = document.createElement("div");
+      grid.className = "media-grid";
+      for (const pl of items) {
+        const tile = document.createElement("div");
+        tile.className = "media-tile";
+
+        const clickBtn = document.createElement("button");
+        clickBtn.type = "button";
+        clickBtn.className = "media-tile-click";
+        clickBtn.addEventListener("click", () => post({ type: "play_saved_playlist", id: pl.id }));
+
+        const poster = document.createElement("div");
+        poster.className = "tile-poster";
+        const collageThumbs = (pl.items || [])
+          .map((it) => state.thumbs && state.thumbs[it.path])
+          .filter(Boolean)
+          .slice(0, 4);
+        if (collageThumbs.length > 0) {
+          const collage = document.createElement("div");
+          collage.className = "playlist-collage";
+          for (let i = 0; i < 4; i++) {
+            if (collageThumbs[i]) {
+              const img = document.createElement("img");
+              img.src = collageThumbs[i];
+              img.alt = "";
+              img.loading = "lazy";
+              collage.appendChild(img);
+            } else {
+              const cell = document.createElement("div");
+              cell.className = "playlist-collage-cell";
+              cell.appendChild(UI.svgIcon("film"));
+              collage.appendChild(cell);
+            }
+          }
+          poster.appendChild(collage);
+        } else {
+          poster.appendChild(UI.svgIcon("playlist", "tile-poster-fallback"));
+        }
+
+        const hoverOverlay = document.createElement("div");
+        hoverOverlay.className = "tile-play-hover";
+        const playOrb = document.createElement("span");
+        playOrb.className = "tile-play-orb";
+        playOrb.appendChild(UI.svgIcon("play"));
+        hoverOverlay.appendChild(playOrb);
+        poster.appendChild(hoverOverlay);
+
+        const countBadge = document.createElement("span");
+        countBadge.className = "tile-badge tabular";
+        countBadge.textContent = `${pl.items.length} ${pl.items.length === 1 ? "item" : "items"}`;
+        poster.appendChild(countBadge);
+        clickBtn.appendChild(poster);
+
+        const meta = document.createElement("div");
+        meta.className = "tile-meta";
+        const textCol = document.createElement("div");
+        textCol.className = "tile-meta-text";
+        const t = document.createElement("div");
+        t.className = "tile-title";
+        t.textContent = pl.display_name;
+        const sub = document.createElement("div");
+        sub.className = "tile-sub";
+        sub.textContent = "Durable SQLite playlist";
+        textCol.append(t, sub);
+
+        const plMenu = [
+          { icon: "play", label: "Play playlist", onSelect: () => post({ type: "play_saved_playlist", id: pl.id }) },
+          { icon: "edit", label: "Rename...", onSelect: () => openRenamePlaylistModal(pl) },
+          { separator: true },
+          {
+            icon: "trash",
+            label: "Delete playlist",
+            danger: true,
+            onSelect: () => openConfirmDeletePlaylistModal(pl),
+          },
+        ];
+
+        const menuBtn = document.createElement("button");
+        menuBtn.type = "button";
+        menuBtn.className = "tile-menu-btn";
+        menuBtn.setAttribute("aria-label", `Actions for playlist ${pl.display_name}`);
+        menuBtn.appendChild(UI.svgIcon("more"));
+        menuBtn.addEventListener("click", (e) => {
+          e.stopPropagation();
+          const r = menuBtn.getBoundingClientRect();
+          UI.ContextMenu.open(r.left, r.bottom + 4, plMenu);
+        });
+
+        meta.append(textCol, menuBtn);
+        tile.append(clickBtn, meta);
+        tile.addEventListener("contextmenu", (e) => {
+          e.preventDefault();
+          UI.ContextMenu.open(e.clientX, e.clientY, plMenu);
+        });
+        grid.appendChild(tile);
+      }
+      container.appendChild(grid);
+    }
+  }
+
+  // ---- Modals: Settings, Media Info, Open URL, Save/Rename/Delete Playlist, Shortcuts ----
 
   function openMediaInfoModal() {
     post({ type: "request_telemetry" });
@@ -721,50 +1388,133 @@
   }
 
   function renderMediaInfoModal() {
-    openModal("info", (root) => {
-      root.appendChild(modalHeader("Media information"));
-      const grid = document.createElement("div");
-      grid.className = "info-grid";
+    openModal("info", { wide: true }, (card) => {
+      card.appendChild(modalHeader("Media information"));
+      const body = document.createElement("div");
+      body.className = "modal-body";
       const s = state.snapshot || {};
       const t = state.telemetry || {};
-      const rows = [
-        ["Title", s.current_title || "—"],
-        ["Source", s.current_location || "—"],
-        ["Video output", t.current_vo || "gpu-next"],
-        ["Hardware decode", t.hwdec_current || "none"],
-        ["Video codec", t.video_codec || "—"],
-        ["Resolution", t.width ? `${t.width} × ${t.height}` : "—"],
-        ["Frame rate", t.fps ? `${t.fps.toFixed(2)} fps` : "—"],
-        ["Pixel format", t.pixel_format || "—"],
-        ["Color / HDR", t.is_hdr ? `HDR (${t.gamma}, peak ${t.sig_peak.toFixed(2)}×)` : `SDR (${t.gamma || "bt.1886"})`],
-        ["Audio codec", t.audio_codec || "—"],
-        ["Dropped frames", String(t.dropped_frames ?? 0)],
-        ["Engine", t.mpv_version || "libmpv"],
+      const hasMedia = Boolean(s.current_location);
+
+      const sections = [
+        {
+          title: "Source & Stream",
+          full: true,
+          rows: [
+            ["Title", s.current_title || "No active media"],
+            ["Location", s.current_location || "—"],
+            ["Duration", s.duration_ms > 0 ? fmtTime(s.duration_ms) : "—"],
+            ["Tracks", `${(s.tracks || []).length} (${(s.tracks || []).filter((x) => x.kind === "subtitle").length} subtitles)`],
+          ],
+        },
+        {
+          title: "Video Pipeline",
+          rows: [
+            ["Video output", t.current_vo || "gpu-next"],
+            ["Hardware decode", t.hwdec_current || "none"],
+            ["Video codec", t.video_codec || "—"],
+            ["Resolution", t.width ? `${t.width} × ${t.height}` : "—"],
+            ["Frame rate", t.fps ? `${t.fps.toFixed(2)} fps` : "—"],
+          ],
+        },
+        {
+          title: "Color, Audio & Health",
+          rows: [
+            ["Pixel format", t.pixel_format || "—"],
+            [
+              "Color / HDR",
+              !hasMedia
+                ? "—"
+                : t.is_hdr
+                ? `HDR (${t.gamma || "pq"}, peak ${(t.sig_peak || 1).toFixed(2)}×)`
+                : `SDR (${t.gamma || "bt.1886"})`,
+            ],
+            ["Audio codec", t.audio_codec || "—"],
+            ["Dropped frames", String(t.dropped_frames ?? 0)],
+            ["Engine", t.mpv_version || "libmpv"],
+          ],
+        },
       ];
-      for (const [k, v] of rows) {
-        const dk = document.createElement("div");
-        dk.className = "info-k";
-        dk.textContent = k;
-        const dv = document.createElement("div");
-        dv.className = "info-v tabular";
-        dv.textContent = v;
-        grid.append(dk, dv);
+
+      const grid = document.createElement("div");
+      grid.className = "info-section-grid";
+      for (const sec of sections) {
+        const box = document.createElement("div");
+        box.className = "info-card" + (sec.full ? " full" : "");
+        const h3 = document.createElement("h3");
+        h3.textContent = sec.title;
+        box.appendChild(h3);
+        for (const [k, v] of sec.rows) {
+          const kv = document.createElement("div");
+          kv.className = "info-kv";
+          const dk = document.createElement("span");
+          dk.className = "info-k";
+          dk.textContent = k;
+          const dv = document.createElement("span");
+          dv.className = "info-v tabular";
+          dv.textContent = v;
+          kv.append(dk, dv);
+          box.appendChild(kv);
+        }
+        grid.appendChild(box);
       }
-      root.appendChild(grid);
+      body.appendChild(grid);
+      card.appendChild(body);
+
+      const foot = document.createElement("div");
+      foot.className = "modal-footer";
+      const copyBtn = document.createElement("button");
+      copyBtn.type = "button";
+      copyBtn.className = "btn-secondary";
+      copyBtn.append(UI.svgIcon("copy"), document.createTextNode("Copy technical details"));
+      copyBtn.addEventListener("click", () => {
+        const lines = sections.flatMap((sec) => sec.rows.map(([k, v]) => `${k}: ${v}`));
+        if (navigator.clipboard && navigator.clipboard.writeText) {
+          navigator.clipboard.writeText(lines.join("\n")).then(() => {
+            pushToast("Technical details copied to clipboard", { ttlMs: 2600 });
+          });
+        }
+      });
+
+      const right = document.createElement("div");
+      right.className = "modal-footer-right";
+      const done = document.createElement("button");
+      done.type = "button";
+      done.className = "btn-primary";
+      done.textContent = "Close";
+      done.addEventListener("click", closeModal);
+      right.appendChild(done);
+      foot.append(copyBtn, right);
+      card.appendChild(foot);
     });
   }
 
   function openUrlModal() {
-    openModal("url", (root) => {
-      root.appendChild(modalHeader("Open network stream"));
+    openModal("url", {}, (card) => {
+      card.appendChild(modalHeader("Open network stream"));
+      const body = document.createElement("div");
+      body.className = "modal-body";
+
       const input = document.createElement("input");
-      input.type = "url";
-      input.className = "modal-input";
+      input.type = "text";
+      input.className = "cv-input";
       input.placeholder = "https://example.com/stream.m3u8 or rtsp://...";
-      root.appendChild(input);
+      input.setAttribute("aria-label", "Network stream URL");
+
+      const hint = document.createElement("div");
+      hint.className = "cv-input-hint";
+      hint.textContent = "Supports direct HTTP/HTTPS media, HLS (.m3u8), and RTSP streams.";
+
+      const errEl = document.createElement("div");
+      errEl.className = "cv-input-error hidden";
+
+      body.append(input, hint, errEl);
+      card.appendChild(body);
 
       const foot = document.createElement("div");
       foot.className = "modal-footer";
+      const right = document.createElement("div");
+      right.className = "modal-footer-right";
       const cancel = document.createElement("button");
       cancel.type = "button";
       cancel.className = "btn-secondary";
@@ -775,33 +1525,64 @@
       go.type = "button";
       go.className = "btn-primary";
       go.textContent = "Play stream";
+
       const submit = () => {
         const url = input.value.trim();
-        if (!url) return;
+        if (!url) {
+          input.classList.add("invalid");
+          errEl.textContent = "Enter a stream URL to play.";
+          errEl.classList.remove("hidden");
+          return;
+        }
+        if (!/^(https?|rtsp|rtsps|mms):\/\/.+/i.test(url)) {
+          input.classList.add("invalid");
+          errEl.textContent = "URL must start with http://, https://, rtsp://, or mms://.";
+          errEl.classList.remove("hidden");
+          return;
+        }
         post({ type: "open_locations", locations: [url], start_index: 0 });
         closeModal();
       };
-      go.addEventListener("click", submit);
+      input.addEventListener("input", () => {
+        input.classList.remove("invalid");
+        errEl.classList.add("hidden");
+      });
       input.addEventListener("keydown", (e) => {
         if (e.key === "Enter") submit();
       });
-      foot.append(cancel, go);
-      root.appendChild(foot);
-      setTimeout(() => input.focus(), 20);
+      go.addEventListener("click", submit);
+
+      right.append(cancel, go);
+      foot.appendChild(right);
+      card.appendChild(foot);
+      setTimeout(() => input.focus({ preventScroll: true }), 20);
     });
   }
 
   function openSavePlaylistModal() {
-    openModal("save_playlist", (root) => {
-      root.appendChild(modalHeader("Save queue as playlist"));
+    openModal("save_playlist", {}, (card) => {
+      card.appendChild(modalHeader("Save queue as playlist"));
+      const body = document.createElement("div");
+      body.className = "modal-body";
       const input = document.createElement("input");
       input.type = "text";
-      input.className = "modal-input";
+      input.className = "cv-input";
       input.placeholder = "Evening Cinema";
-      root.appendChild(input);
+      input.setAttribute("aria-label", "Playlist name");
+
+      const hint = document.createElement("div");
+      hint.className = "cv-input-hint";
+      hint.textContent = `Saves ${(state.queue || []).length} queued items into Cineveil's durable playlist storage.`;
+
+      const errEl = document.createElement("div");
+      errEl.className = "cv-input-error hidden";
+      body.append(input, hint, errEl);
+      card.appendChild(body);
 
       const foot = document.createElement("div");
       foot.className = "modal-footer";
+      const right = document.createElement("div");
+      right.className = "modal-footer-right";
       const cancel = document.createElement("button");
       cancel.type = "button";
       cancel.className = "btn-secondary";
@@ -813,7 +1594,12 @@
       save.textContent = "Save playlist";
       const submit = () => {
         const name = input.value.trim();
-        if (!name) return;
+        if (!name) {
+          input.classList.add("invalid");
+          errEl.textContent = "Enter a name for this playlist.";
+          errEl.classList.remove("hidden");
+          return;
+        }
         post({ type: "save_queue_as_playlist", name });
         closeModal();
       };
@@ -821,201 +1607,635 @@
       input.addEventListener("keydown", (e) => {
         if (e.key === "Enter") submit();
       });
-      foot.append(cancel, save);
-      root.appendChild(foot);
-      setTimeout(() => input.focus(), 20);
+      right.append(cancel, save);
+      foot.appendChild(right);
+      card.appendChild(foot);
+      setTimeout(() => input.focus({ preventScroll: true }), 20);
     });
   }
 
-  function openSettingsModal() {
-    const cur = Object.assign({}, state.settings || {});
-    openModal("settings", (root) => {
-      root.appendChild(modalHeader("Settings"));
+  function openRenamePlaylistModal(pl) {
+    openModal("rename_playlist", {}, (card) => {
+      card.appendChild(modalHeader("Rename playlist"));
+      const body = document.createElement("div");
+      body.className = "modal-body";
+      const input = document.createElement("input");
+      input.type = "text";
+      input.className = "cv-input";
+      input.value = pl.display_name;
+      input.setAttribute("aria-label", "New playlist name");
+      body.appendChild(input);
+      card.appendChild(body);
 
-      const addSelect = (group, title, desc, value, options, onChange) => {
-        const row = document.createElement("div");
-        row.className = "setting-row";
-        const lbl = document.createElement("label");
-        lbl.textContent = title;
-        if (desc) {
-          const sm = document.createElement("small");
-          sm.textContent = desc;
-          lbl.appendChild(sm);
-        }
-        const sel = document.createElement("select");
-        for (const [val, text] of options) {
-          const opt = document.createElement("option");
-          opt.value = val;
-          opt.textContent = text;
-          if (String(value) === String(val)) opt.selected = true;
-          sel.appendChild(opt);
-        }
-        sel.addEventListener("change", () => onChange(sel.value));
-        row.append(lbl, sel);
-        group.appendChild(row);
+      const foot = document.createElement("div");
+      foot.className = "modal-footer";
+      const right = document.createElement("div");
+      right.className = "modal-footer-right";
+      const cancel = document.createElement("button");
+      cancel.type = "button";
+      cancel.className = "btn-secondary";
+      cancel.textContent = "Cancel";
+      cancel.addEventListener("click", closeModal);
+      const save = document.createElement("button");
+      save.type = "button";
+      save.className = "btn-primary";
+      save.textContent = "Rename";
+      const submit = () => {
+        const name = input.value.trim();
+        if (!name) return;
+        post({ type: "rename_playlist", id: pl.id, name });
+        closeModal();
       };
+      save.addEventListener("click", submit);
+      input.addEventListener("keydown", (e) => {
+        if (e.key === "Enter") submit();
+      });
+      right.append(cancel, save);
+      foot.appendChild(right);
+      card.appendChild(foot);
+      setTimeout(() => {
+        input.focus({ preventScroll: true });
+        input.select();
+      }, 20);
+    });
+  }
 
-      const addToggle = (group, title, desc, checked, onChange) => {
-        const row = document.createElement("div");
-        row.className = "setting-row";
-        const lbl = document.createElement("label");
-        lbl.textContent = title;
-        if (desc) {
-          const sm = document.createElement("small");
-          sm.textContent = desc;
-          lbl.appendChild(sm);
-        }
-        const cb = document.createElement("input");
-        cb.type = "checkbox";
-        cb.checked = Boolean(checked);
-        cb.addEventListener("change", () => onChange(cb.checked));
-        row.append(lbl, cb);
-        group.appendChild(row);
-      };
+  function openConfirmDeletePlaylistModal(pl) {
+    openModal("confirm_delete", {}, (card) => {
+      card.appendChild(modalHeader("Delete playlist"));
+      const body = document.createElement("div");
+      body.className = "modal-body";
+      const p = document.createElement("p");
+      p.style.margin = "0";
+      p.style.color = "var(--cv-ink-secondary)";
+      p.textContent = `Delete "${pl.display_name}" (${pl.items.length} items)? Your media files on disk will not be affected.`;
+      body.appendChild(p);
+      card.appendChild(body);
 
-      const gVis = document.createElement("div");
-      gVis.className = "setting-group";
-      const h1 = document.createElement("h3");
-      h1.textContent = "Appearance & accessibility";
-      gVis.appendChild(h1);
-      addSelect(
-        gVis,
-        "Glass effect",
-        "Low-cost or solid fallback reduces GPU compositing overhead",
-        cur.glass_mode || "full",
-        [
-          ["full", "Full cinema glass"],
-          ["reduced", "Reduced translucency"],
-          ["solid", "Solid dark slate"],
-        ],
-        (v) => {
-          cur.glass_mode = v;
-          saveSettings();
-        }
-      );
-      addToggle(
-        gVis,
-        "Reduce motion",
-        "Disable HUD transitions and button transforms",
-        cur.reduced_motion,
-        (v) => {
-          cur.reduced_motion = v;
-          saveSettings();
-        }
-      );
-      addSelect(
-        gVis,
-        "Hide controls delay",
-        "Idle time before transport controls fade out during playback",
-        cur.controls_hide_delay_secs || 3,
-        [
-          ["2", "2 seconds"],
-          ["3", "3 seconds"],
-          ["5", "5 seconds"],
-          ["8", "8 seconds"],
-        ],
-        (v) => {
-          cur.controls_hide_delay_secs = Number(v);
-          saveSettings();
-        }
-      );
-      root.appendChild(gVis);
+      const foot = document.createElement("div");
+      foot.className = "modal-footer";
+      const right = document.createElement("div");
+      right.className = "modal-footer-right";
+      const cancel = document.createElement("button");
+      cancel.type = "button";
+      cancel.className = "btn-secondary";
+      cancel.textContent = "Cancel";
+      cancel.addEventListener("click", closeModal);
+      const del = document.createElement("button");
+      del.type = "button";
+      del.className = "btn-secondary danger";
+      del.textContent = "Delete";
+      del.addEventListener("click", () => {
+        post({ type: "delete_playlist", id: pl.id });
+        closeModal();
+      });
+      right.append(cancel, del);
+      foot.appendChild(right);
+      card.appendChild(foot);
+    });
+  }
 
-      const gPlay = document.createElement("div");
-      gPlay.className = "setting-group";
-      const h2 = document.createElement("h3");
-      h2.textContent = "Playback & resume";
-      gPlay.appendChild(h2);
-      addToggle(
-        gPlay,
-        "Remember playback position",
-        "Saves resume position for media longer than 1 minute",
-        cur.persist_playback_position !== false,
-        (v) => {
-          cur.persist_playback_position = v;
-          saveSettings();
-        }
-      );
-      addToggle(
-        gPlay,
-        "Auto-resume without prompting",
-        "Jump directly to saved position instead of showing a toast",
-        cur.auto_resume_playback,
-        (v) => {
-          cur.auto_resume_playback = v;
-          saveSettings();
-        }
-      );
-      addSelect(
-        gPlay,
-        "Maximum volume",
-        "Allow software audio amplification past 100%",
-        cur.max_volume || 150,
-        [
-          ["100", "100%"],
-          ["150", "150%"],
-          ["200", "200%"],
-        ],
-        (v) => {
-          cur.max_volume = Number(v);
-          saveSettings();
-        }
-      );
-      addToggle(
-        gPlay,
-        "Enqueue neighboring files in folder",
-        "Automatically queue sibling videos when opening a single file",
-        Boolean(cur.enqueue_neighboring_files),
-        (v) => {
-          cur.enqueue_neighboring_files = v;
-          saveSettings();
-        }
-      );
-      addToggle(
-        gPlay,
-        "Keep display awake during video playback",
-        "Prevents screen sleep while video is playing",
-        cur.keep_display_awake !== false,
-        (v) => {
-          cur.keep_display_awake = v;
-          saveSettings();
-        }
-      );
-      root.appendChild(gPlay);
+  function openShortcutsModal() {
+    openModal("shortcuts", { wide: true }, (card) => {
+      card.appendChild(modalHeader("Keyboard shortcuts"));
+      const body = document.createElement("div");
+      body.className = "modal-body";
+      const groups = [
+        {
+          title: "Playback & Speed",
+          items: [
+            ["Play / Pause", ["Space", "K"]],
+            ["Hold for 2× / 4× speed", ["Hold Space"]],
+            ["Step speed ±0.25×", ["Shift+<", "Shift+>"]],
+            ["Frame step (paused)", [",", "."]],
+            ["Save frame screenshot", ["S"]],
+          ],
+        },
+        {
+          title: "Seeking & Navigation",
+          items: [
+            ["Seek backward / forward", ["Left", "Right"]],
+            ["Fine seek (0.2× step)", ["Shift+←", "Shift+→"]],
+            ["Large seek (2× step)", ["Ctrl+←", "Ctrl+→"]],
+            ["Jump to 0% – 90%", ["0–9"]],
+            ["Jump to start / end", ["Home", "End"]],
+          ],
+        },
+        {
+          title: "Audio & Window",
+          items: [
+            ["Volume ±5%", ["↑", "↓"]],
+            ["Mute / Unmute", ["M"]],
+            ["Toggle Fullscreen", ["F", "F11"]],
+            ["Mini-window PiP", ["P"]],
+            ["Return to Library", ["B"]],
+          ],
+        },
+        {
+          title: "Files & Panels",
+          items: [
+            ["Open media file(s)", ["Ctrl+O"]],
+            ["Open stream URL", ["Ctrl+U"]],
+            ["Play Queue drawer", ["Q"]],
+            ["Media information", ["I"]],
+            ["Settings", ["Ctrl+,"]],
+          ],
+        },
+      ];
 
-      const gWin = document.createElement("div");
-      gWin.className = "setting-group";
-      const h3 = document.createElement("h3");
-      h3.textContent = "Windows integration";
-      gWin.appendChild(h3);
-      const assocRow = document.createElement("div");
-      assocRow.className = "setting-row";
-      const assocLbl = document.createElement("label");
-      assocLbl.textContent = "Register Windows file associations";
-      const assocSm = document.createElement("small");
-      assocSm.textContent = "Registers Cineveil in per-user Open With menu (no admin required)";
-      assocLbl.appendChild(assocSm);
-      const assocBtn = document.createElement("button");
-      assocBtn.type = "button";
-      assocBtn.className = "btn-secondary";
-      assocBtn.textContent = "Register";
-      assocBtn.addEventListener("click", () => post({ type: "register_file_associations" }));
-      assocRow.append(assocLbl, assocBtn);
-      gWin.appendChild(assocRow);
-      root.appendChild(gWin);
+      const grid = document.createElement("div");
+      grid.className = "shortcuts-grid";
+      for (const g of groups) {
+        const box = document.createElement("div");
+        box.className = "info-card";
+        const h3 = document.createElement("h3");
+        h3.textContent = g.title;
+        box.appendChild(h3);
+        for (const [label, keys] of g.items) {
+          const row = document.createElement("div");
+          row.className = "shortcut-row";
+          const lbl = document.createElement("span");
+          lbl.textContent = label;
+          const kWrap = document.createElement("span");
+          kWrap.className = "shortcut-keys";
+          for (const k of keys) {
+            const cap = document.createElement("span");
+            cap.className = "kbd";
+            cap.textContent = k;
+            kWrap.appendChild(cap);
+          }
+          row.append(lbl, kWrap);
+          box.appendChild(row);
+        }
+        grid.appendChild(box);
+      }
+      body.appendChild(grid);
+      card.appendChild(body);
 
-      function saveSettings() {
+      const foot = document.createElement("div");
+      foot.className = "modal-footer";
+      const right = document.createElement("div");
+      right.className = "modal-footer-right";
+      const done = document.createElement("button");
+      done.type = "button";
+      done.className = "btn-primary";
+      done.textContent = "Done";
+      done.addEventListener("click", closeModal);
+      right.appendChild(done);
+      foot.appendChild(right);
+      card.appendChild(foot);
+    });
+  }
+
+  function openSettingsModal(initialTab) {
+    if (initialTab) state.settingsTab = initialTab;
+    renderSettingsModal();
+  }
+
+  function renderSettingsModal() {
+    const cur = Object.assign({}, DEFAULT_SETTINGS, state.settings || {});
+    openModal("settings", { wide: true }, (card) => {
+      card.appendChild(modalHeader("Settings"));
+
+      const TABS = [
+        ["appearance", "Appearance"],
+        ["playback", "Playback"],
+        ["tracks", "Subtitles & Audio"],
+        ["engine", "Video Engine"],
+        ["system", "System"],
+      ];
+
+      const tabBar = document.createElement("div");
+      tabBar.className = "settings-tabs";
+      tabBar.setAttribute("role", "tablist");
+      tabBar.setAttribute("aria-label", "Settings categories");
+
+      const body = document.createElement("div");
+      body.className = "modal-body";
+
+      function commitSettings() {
         state.settings = Object.assign({}, cur);
         applyVisualSettings(state.settings);
         post({ type: "update_settings", settings: state.settings });
       }
+
+      function makeSection(title) {
+        const sec = document.createElement("div");
+        sec.className = "setting-section";
+        const h = document.createElement("h3");
+        h.className = "setting-section-title";
+        h.textContent = title;
+        const grp = document.createElement("div");
+        grp.className = "setting-card";
+        sec.append(h, grp);
+        body.appendChild(sec);
+        return grp;
+      }
+
+      function addRow(grp, cfg) {
+        const row = document.createElement("div");
+        row.className = "setting-row" + (cfg.disabled ? " disabled" : "");
+        const info = document.createElement("div");
+        info.className = "setting-info";
+
+        const line = document.createElement("div");
+        line.className = "setting-label-line";
+        const lbl = document.createElement("span");
+        lbl.className = "setting-label";
+        lbl.textContent = cfg.title;
+        line.appendChild(lbl);
+
+        if (cfg.effect) {
+          const b = document.createElement("span");
+          b.className = "cv-badge" + (cfg.effectTone ? ` ${cfg.effectTone}` : "");
+          b.textContent = cfg.effect;
+          line.appendChild(b);
+        }
+        info.appendChild(line);
+
+        if (cfg.desc) {
+          const d = document.createElement("div");
+          d.className = "setting-desc";
+          d.textContent = cfg.desc;
+          info.appendChild(d);
+        }
+
+        const ctrl = document.createElement("div");
+        ctrl.className = "setting-control";
+        if (Array.isArray(cfg.controls)) {
+          for (const c of cfg.controls) ctrl.appendChild(c);
+        } else if (cfg.control) {
+          ctrl.appendChild(cfg.control);
+        }
+        row.append(info, ctrl);
+        grp.appendChild(row);
+        return row;
+      }
+
+      function renderActiveTab() {
+        UI.closeAnySelect(false);
+        body.textContent = "";
+        tabBar.querySelectorAll(".settings-tab").forEach((b) => {
+          b.setAttribute("aria-selected", b.dataset.tab === state.settingsTab ? "true" : "false");
+        });
+
+        if (state.settingsTab === "appearance") {
+          const g1 = makeSection("Material & Motion");
+          addRow(g1, {
+            title: "Glass effect",
+            effect: "Immediate",
+            desc: "Choose Obsidian Cinema Glass, reduced translucency, or zero-alpha solid slate. Default: Full.",
+            control: UI.createSegmented({
+              ariaLabel: "Glass effect",
+              value: cur.glass_mode || "full",
+              options: [
+                { value: "full", label: "Full" },
+                { value: "reduced", label: "Reduced" },
+                { value: "solid", label: "Solid" },
+              ],
+              onChange: (v) => {
+                cur.glass_mode = v;
+                commitSettings();
+              },
+            }).el,
+          });
+          addRow(g1, {
+            title: "Reduce motion",
+            effect: "Immediate",
+            desc: "Disable HUD fade/scale transitions and button micro-springs (also honors Windows setting). Default: Off.",
+            control: UI.createSwitch({
+              ariaLabel: "Reduce motion",
+              checked: cur.reduced_motion,
+              onChange: (v) => {
+                cur.reduced_motion = v;
+                commitSettings();
+              },
+            }).el,
+          });
+
+          const g2 = makeSection("Player HUD");
+          addRow(g2, {
+            title: "Hide controls delay",
+            effect: "Immediate",
+            desc: "Idle time before transport controls fade away during active playback. Default: 3 seconds.",
+            control: UI.createSelect({
+              ariaLabel: "Hide controls delay",
+              value: String(cur.controls_hide_delay_secs || 3),
+              defaultValue: "3",
+              options: [
+                { value: "2", label: "2 seconds" },
+                { value: "3", label: "3 seconds" },
+                { value: "5", label: "5 seconds" },
+                { value: "8", label: "8 seconds" },
+                { value: "15", label: "15 seconds" },
+              ],
+              onChange: (v) => {
+                cur.controls_hide_delay_secs = Number(v);
+                commitSettings();
+              },
+            }).el,
+          });
+          addRow(g2, {
+            title: "Default time readout",
+            effect: "Immediate",
+            desc: "Right-side scrubber display (you can also click it anytime while watching). Default: Remaining.",
+            control: UI.createSegmented({
+              ariaLabel: "Default time readout",
+              value: cur.show_remaining_time !== false ? "remaining" : "total",
+              options: [
+                { value: "remaining", label: "Remaining" },
+                { value: "total", label: "Total" },
+              ],
+              onChange: (v) => {
+                cur.show_remaining_time = v === "remaining";
+                commitSettings();
+                renderPlaybackTick();
+              },
+            }).el,
+          });
+        } else if (state.settingsTab === "playback") {
+          const g1 = makeSection("Resume & History");
+          let autoResumeRow = null;
+          let autoResumeSw = null;
+          addRow(g1, {
+            title: "Remember playback position",
+            effect: "Immediate",
+            desc: "Saves resume position for media longer than 1 minute (past 30s and before last 10s). Default: On.",
+            control: UI.createSwitch({
+              ariaLabel: "Remember playback position",
+              checked: cur.persist_playback_position !== false,
+              onChange: (v) => {
+                cur.persist_playback_position = v;
+                if (autoResumeRow) autoResumeRow.classList.toggle("disabled", !v);
+                if (autoResumeSw) autoResumeSw.setDisabled(!v);
+                commitSettings();
+              },
+            }).el,
+          });
+          autoResumeSw = UI.createSwitch({
+            ariaLabel: "Auto-resume without prompting",
+            checked: cur.auto_resume_playback,
+            disabled: cur.persist_playback_position === false,
+            onChange: (v) => {
+              cur.auto_resume_playback = v;
+              commitSettings();
+            },
+          });
+          autoResumeRow = addRow(g1, {
+            title: "Auto-resume without prompting",
+            effect: "Immediate",
+            disabled: cur.persist_playback_position === false,
+            desc: "Jump straight to saved position instead of showing a resume toast. Default: Off.",
+            control: autoResumeSw.el,
+          });
+          addRow(g1, {
+            title: "Record recent history",
+            effect: "Immediate",
+            desc: "Keep up to 100 recently played items locally in cineveil.db. Default: On.",
+            control: UI.createSwitch({
+              ariaLabel: "Record recent history",
+              checked: cur.show_recent !== false,
+              onChange: (v) => {
+                cur.show_recent = v;
+                commitSettings();
+              },
+            }).el,
+          });
+
+          const g2 = makeSection("Seeking & Queue Behavior");
+          addRow(g2, {
+            title: "Seek backward step",
+            effect: "Immediate",
+            desc: "Distance for Left / J key and rewind orb. Default: 10 seconds.",
+            control: UI.createSelect({
+              ariaLabel: "Seek backward step",
+              value: String(cur.rewind_step_secs || 10),
+              defaultValue: "10",
+              options: [
+                { value: "5", label: "5 seconds" },
+                { value: "10", label: "10 seconds" },
+                { value: "15", label: "15 seconds" },
+                { value: "30", label: "30 seconds" },
+              ],
+              onChange: (v) => {
+                cur.rewind_step_secs = Number(v);
+                commitSettings();
+              },
+            }).el,
+          });
+          addRow(g2, {
+            title: "Seek forward step",
+            effect: "Immediate",
+            desc: "Distance for Right / L key and forward orb. Default: 10 seconds.",
+            control: UI.createSelect({
+              ariaLabel: "Seek forward step",
+              value: String(cur.forward_step_secs || 10),
+              defaultValue: "10",
+              options: [
+                { value: "5", label: "5 seconds" },
+                { value: "10", label: "10 seconds" },
+                { value: "15", label: "15 seconds" },
+                { value: "30", label: "30 seconds" },
+              ],
+              onChange: (v) => {
+                cur.forward_step_secs = Number(v);
+                commitSettings();
+              },
+            }).el,
+          });
+          addRow(g2, {
+            title: "Enqueue neighboring files in folder",
+            effect: "Immediate",
+            desc: "Automatically queue sibling videos when opening a single file so Next/Previous work immediately. Default: Off.",
+            control: UI.createSwitch({
+              ariaLabel: "Enqueue neighboring files",
+              checked: Boolean(cur.enqueue_neighboring_files),
+              onChange: (v) => {
+                cur.enqueue_neighboring_files = v;
+                commitSettings();
+              },
+            }).el,
+          });
+          addRow(g2, {
+            title: "Keep display awake during video",
+            effect: "Immediate",
+            desc: "Prevents Windows display sleep while video is actively playing. Default: On.",
+            control: UI.createSwitch({
+              ariaLabel: "Keep display awake",
+              checked: cur.keep_display_awake !== false,
+              onChange: (v) => {
+                cur.keep_display_awake = v;
+                commitSettings();
+              },
+            }).el,
+          });
+        } else if (state.settingsTab === "tracks") {
+          const g1 = makeSection("Audio");
+          addRow(g1, {
+            title: "Maximum volume ceiling",
+            effect: "Immediate",
+            desc: "Allow software gain amplification past 100% for quiet recordings. Default: 150%.",
+            control: UI.createSegmented({
+              ariaLabel: "Maximum volume",
+              value: String(cur.max_volume || 150),
+              options: [
+                { value: "100", label: "100%" },
+                { value: "150", label: "150%" },
+                { value: "200", label: "200%" },
+              ],
+              onChange: (v) => {
+                cur.max_volume = Number(v);
+                if (cur.volume > cur.max_volume) cur.volume = cur.max_volume;
+                commitSettings();
+              },
+            }).el,
+          });
+
+          const g2 = makeSection("Subtitles");
+          const subInput = document.createElement("input");
+          subInput.type = "text";
+          subInput.className = "cv-input";
+          subInput.style.width = "220px";
+          subInput.style.height = "32px";
+          subInput.value = cur.preferred_subtitle_languages || "";
+          subInput.placeholder = "zh,en,ja";
+          subInput.setAttribute("aria-label", "Preferred subtitle languages");
+          subInput.addEventListener("change", () => {
+            cur.preferred_subtitle_languages = subInput.value.trim();
+            commitSettings();
+          });
+          addRow(g2, {
+            title: "Preferred subtitle languages",
+            effect: "Next file",
+            desc: "Comma-separated ISO codes or names checked in order when opening media. Default: zh,zho,chi,en,eng,English.",
+            control: subInput,
+          });
+        } else if (state.settingsTab === "engine") {
+          const g1 = makeSection("libmpv GPU Video Pipeline");
+          addRow(g1, {
+            title: "Hardware video decoding",
+            effect: "Live / Next file",
+            desc: "Auto-safe uses D3D11VA hardware acceleration with safe fallback; Software forces CPU decode. Default: Auto-safe.",
+            control: UI.createSegmented({
+              ariaLabel: "Hardware decoding mode",
+              value: cur.hwdec_mode || "auto_safe",
+              options: [
+                { value: "auto_safe", label: "Auto-safe" },
+                { value: "d3d11va", label: "D3D11VA" },
+                { value: "software", label: "Software" },
+              ],
+              onChange: (v) => {
+                cur.hwdec_mode = v;
+                commitSettings();
+              },
+            }).el,
+          });
+          addRow(g1, {
+            title: "HDR colorspace hint",
+            effect: "Restart required",
+            effectTone: "amber",
+            desc: "Pass target-colorspace-hint to libmpv gpu-next alongside BT.2390 tone-mapping. Default: On.",
+            control: UI.createSwitch({
+              ariaLabel: "HDR colorspace hint",
+              checked: cur.hdr_passthrough_hint !== false,
+              onChange: (v) => {
+                cur.hdr_passthrough_hint = v;
+                commitSettings();
+              },
+            }).el,
+          });
+        } else if (state.settingsTab === "system") {
+          const g1 = makeSection("Windows Integration (Per-User HKCU)");
+          const statusBadge = document.createElement("span");
+          statusBadge.className = "cv-badge " + (state.associationsRegistered ? "success" : "");
+          statusBadge.textContent = state.associationsRegistered ? "Registered" : "Not registered";
+
+          const regBtn = document.createElement("button");
+          regBtn.type = "button";
+          regBtn.className = "btn-secondary";
+          regBtn.textContent = state.associationsRegistered ? "Re-register" : "Register";
+          regBtn.addEventListener("click", () => post({ type: "register_file_associations" }));
+
+          const unregBtn = document.createElement("button");
+          unregBtn.type = "button";
+          unregBtn.className = "btn-ghost danger";
+          unregBtn.textContent = "Remove";
+          unregBtn.disabled = !state.associationsRegistered;
+          unregBtn.addEventListener("click", () => post({ type: "unregister_file_associations" }));
+
+          addRow(g1, {
+            title: "Windows Open With associations",
+            desc: "Adds or cleanly removes Cineveil from Explorer's Open With menu under HKCU\\Software\\Classes (no admin required).",
+            controls: [statusBadge, regBtn, unregBtn],
+          });
+
+          const g2 = makeSection("About & Privacy");
+          const folderCount = (cur.library_folders || []).length;
+          const addFolderBtn = document.createElement("button");
+          addFolderBtn.type = "button";
+          addFolderBtn.className = "btn-secondary";
+          addFolderBtn.textContent = "Add folder";
+          addFolderBtn.addEventListener("click", () => post({ type: "pick_library_folder" }));
+          addRow(g2, {
+            title: `Indexed library folders (${folderCount})`,
+            desc: "Scanned strictly on demand with zero background indexing services.",
+            control: addFolderBtn,
+          });
+          const privBadge = document.createElement("span");
+          privBadge.className = "cv-badge success";
+          privBadge.textContent = "100% Offline";
+          addRow(g2, {
+            title: "Cineveil v0.2.0",
+            desc: "Independent Rust media player (GPL-3.0-or-later). Zero telemetry, zero accounts, zero auto-updaters.",
+            control: privBadge,
+          });
+        }
+      }
+
+      for (const [id, label] of TABS) {
+        const t = document.createElement("button");
+        t.type = "button";
+        t.className = "settings-tab";
+        t.dataset.tab = id;
+        t.setAttribute("role", "tab");
+        t.setAttribute("aria-selected", id === state.settingsTab ? "true" : "false");
+        t.textContent = label;
+        t.addEventListener("click", () => {
+          state.settingsTab = id;
+          renderActiveTab();
+        });
+        tabBar.appendChild(t);
+      }
+
+      card.append(tabBar, body);
+      renderActiveTab();
+
+      const foot = document.createElement("div");
+      foot.className = "modal-footer";
+      const resetBtn = document.createElement("button");
+      resetBtn.type = "button";
+      resetBtn.className = "btn-ghost danger";
+      resetBtn.textContent = "Restore defaults";
+      resetBtn.addEventListener("click", () => post({ type: "reset_settings" }));
+
+      const right = document.createElement("div");
+      right.className = "modal-footer-right";
+      const doneBtn = document.createElement("button");
+      doneBtn.type = "button";
+      doneBtn.className = "btn-primary";
+      doneBtn.textContent = "Done";
+      doneBtn.addEventListener("click", closeModal);
+      right.appendChild(doneBtn);
+      foot.append(resetBtn, right);
+      card.appendChild(foot);
     });
   }
 
-  // ---- Interactive Scrubber (hover chapter/time preview + smooth drag) ----
+  // ---- Interactive Scrubber (Live Throttled Preview, Edge-Clamped Tooltip, Cancelable!) ----
 
   function setupScrubber() {
     const wrap = el("scrubberWrap");
+    const hoverFill = el("scrubberHoverFill");
     const tooltip = el("scrubberTooltip");
     const ttTime = el("tooltipTime");
     const ttChap = el("tooltipChap");
@@ -1029,8 +2249,14 @@
     function updateHoverPreview(ratio) {
       const s = state.snapshot;
       const dur = s ? Math.max(0, s.duration_ms || 0) : 0;
+      if (dur <= 0) {
+        tooltip.classList.remove("visible");
+        return;
+      }
       const targetMs = Math.round(ratio * dur);
       ttTime.textContent = fmtTime(targetMs);
+      hoverFill.style.width = `${(ratio * 100).toFixed(2)}%`;
+
       let chapTitle = "";
       if (s && Array.isArray(s.chapters)) {
         for (const ch of s.chapters) {
@@ -1039,16 +2265,43 @@
       }
       ttChap.textContent = chapTitle;
       ttChap.style.display = chapTitle ? "block" : "none";
-      tooltip.style.left = `${(ratio * 100).toFixed(2)}%`;
+
+      // Clamp tooltip horizontally so it never clips off left or right window edges
+      const wrapRect = wrap.getBoundingClientRect();
+      const ttW = tooltip.getBoundingClientRect().width || 68;
+      const rawPx = ratio * wrapRect.width;
+      const half = ttW / 2 + 4;
+      const clampedPx = Math.max(half, Math.min(wrapRect.width - half, rawPx));
+      tooltip.style.left = `${Math.round(clampedPx)}px`;
       tooltip.classList.add("visible");
     }
 
+    function cancelDrag() {
+      if (!state.draggingScrub) return;
+      state.draggingScrub = false;
+      wrap.classList.remove("dragging");
+      tooltip.classList.remove("visible");
+      post({ type: "seek_absolute_ms", position_ms: state.preDragPosMs });
+      syncOverlayBlocker();
+      renderPlaybackTick();
+      showOsd("Seek cancelled");
+    }
+
     wrap.addEventListener("pointermove", (e) => {
+      const s = state.snapshot;
+      const dur = s ? Math.max(0, s.duration_ms || 0) : 0;
+      if (dur <= 0) return;
       const r = ratioFromEvent(e);
       updateHoverPreview(r);
       if (state.draggingScrub) {
         state.scrubRatio = r;
-        renderPlayer();
+        renderPlaybackTick();
+        // Throttled live preview seek (~65ms) so frame responds smoothly while scrubbing
+        const now = performance.now();
+        if (now - state.lastLiveSeekAt >= 65) {
+          state.lastLiveSeekAt = now;
+          post({ type: "seek_absolute_ms", position_ms: Math.round(r * dur) });
+        }
       }
     });
 
@@ -1059,14 +2312,19 @@
     });
 
     wrap.addEventListener("pointerdown", (e) => {
+      const s = state.snapshot;
+      const dur = s ? Math.max(0, s.duration_ms || 0) : 0;
+      if (dur <= 0) return;
       e.preventDefault();
       wrap.setPointerCapture(e.pointerId);
+      state.preDragPosMs = Math.max(0, s.position_ms || 0);
       state.draggingScrub = true;
+      state.lastLiveSeekAt = 0;
       wrap.classList.add("dragging");
       state.scrubRatio = ratioFromEvent(e);
       updateHoverPreview(state.scrubRatio);
       syncOverlayBlocker();
-      renderPlayer();
+      renderPlaybackTick();
     });
 
     wrap.addEventListener("pointerup", (e) => {
@@ -1082,15 +2340,46 @@
         wrap.releasePointerCapture(e.pointerId);
       }
     });
+
+    wrap.addEventListener("pointercancel", () => cancelDrag());
+
+    wrap.addEventListener("keydown", (e) => {
+      const s = state.snapshot;
+      if (!s || !s.duration_ms) return;
+      if (e.key === "Escape" && state.draggingScrub) {
+        e.preventDefault();
+        cancelDrag();
+        return;
+      }
+      if (e.key === "PageUp") {
+        e.preventDefault();
+        post({ type: "seek_relative_ms", delta_ms: 30_000 });
+        showOsd("+30s");
+      } else if (e.key === "PageDown") {
+        e.preventDefault();
+        post({ type: "seek_relative_ms", delta_ms: -30_000 });
+        showOsd("-30s");
+      }
+    });
+
+    window.addEventListener("keydown", (e) => {
+      if (e.key === "Escape" && state.draggingScrub) {
+        e.preventDefault();
+        cancelDrag();
+      }
+    });
   }
 
-  // ---- Keyboard Shortcuts (Screenbox ergonomics + full accessibility) ----
+  // ---- Keyboard Shortcuts ----
 
   function setupKeyboard() {
     window.addEventListener("keydown", (e) => {
       const tag = e.target && e.target.tagName;
-      if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT") {
-        if (e.key === "Escape") closeModal();
+      if (tag === "INPUT" || tag === "TEXTAREA") {
+        if (e.key === "Escape") {
+          if (state.modalKind) closeModal();
+          else e.target.blur();
+        }
         return;
       }
 
@@ -1109,17 +2398,29 @@
         openSettingsModal();
         return;
       }
+      if (e.ctrlKey && e.key.toLowerCase() === "f" && state.mode === "home") {
+        e.preventDefault();
+        el("searchInput").focus();
+        return;
+      }
+      if (e.key === "?" || e.key === "F1") {
+        e.preventDefault();
+        if (state.modalKind === "shortcuts") closeModal();
+        else openShortcutsModal();
+        return;
+      }
 
       if (e.key === "Escape") {
+        if (UI.ContextMenu.isOpen()) return UI.ContextMenu.close();
         if (state.modalKind) return closeModal();
-        if (state.activePopover) return closePopovers();
+        if (UI.PopoverManager.isOpen()) return UI.PopoverManager.close(true);
         if (state.queueOpen) return setQueueOpen(false);
         if (state.isFullscreen) return post({ type: "set_fullscreen", fullscreen: false });
         if (state.isPip) return post({ type: "toggle_pip" });
         return;
       }
 
-      if (state.mode !== "player") return;
+      if (state.mode !== "player" || state.modalKind !== null) return;
       post({ type: "user_activity" });
 
       if (e.code === "Space" && !e.repeat) {
@@ -1133,7 +2434,7 @@
             state.spaceBoostActive = true;
             const boost = state.speedBeforeHold >= 2.0 ? 4.0 : 2.0;
             post({ type: "set_speed", speed: boost });
-            showOsd(`${boost}×`, true);
+            showOsd(`${boost}× Fast forward`, { persistent: true, boost: true });
           }, 500);
         }
         return;
@@ -1237,11 +2538,49 @@
   // ---- Wire Controls ----
 
   function bindEvents() {
+    UI.PopoverManager.onChange(() => syncOverlayBlocker());
+    UI.ContextMenu.onToggle((open) => {
+      state.contextOpen = open;
+      syncOverlayBlocker();
+    });
+
+    // Mount Custom Accessible Volume Slider (replaces native <input type="range">)
+    volumeSliderCtrl = UI.createSlider({
+      ariaLabel: "Volume percentage",
+      min: 0,
+      max: 150,
+      step: 1,
+      value: 100,
+      unityMark: 100,
+      formatValue: (v) => `${v}%`,
+      onInput: (v) => post({ type: "set_volume", volume: v }),
+    });
+    el("volumeSliderHost").appendChild(volumeSliderCtrl.el);
+
+    // Home header & rail controls
     el("btnHomeOpenFile").addEventListener("click", () => post({ type: "pick_files" }));
-    el("btnHomeOpenUrl").addEventListener("click", openUrlModal);
-    el("btnHomeSettings").addEventListener("click", openSettingsModal);
+    el("btnHomeOpenMenu").addEventListener("click", () =>
+      UI.PopoverManager.open("popoverHomeOpen", el("btnHomeOpenMenu"), "below-right")
+    );
+    el("btnMenuOpenFiles").addEventListener("click", () => {
+      UI.PopoverManager.close(false);
+      post({ type: "pick_files" });
+    });
+    el("btnMenuOpenFolder").addEventListener("click", () => {
+      UI.PopoverManager.close(false);
+      post({ type: "pick_open_folder" });
+    });
+    el("btnMenuOpenUrl").addEventListener("click", () => {
+      UI.PopoverManager.close(false);
+      openUrlModal();
+    });
+
+    el("btnHomeSettings").addEventListener("click", () => openSettingsModal());
+    el("btnHomeShortcuts").addEventListener("click", openShortcutsModal);
     el("btnReturnToPlayer").addEventListener("click", () => setMode("player"));
     el("btnMiniToggle").addEventListener("click", () => post({ type: "toggle_play_pause" }));
+    el("btnMiniPrev").addEventListener("click", () => post({ type: "previous_track" }));
+    el("btnMiniNext").addEventListener("click", () => post({ type: "next_track" }));
 
     document.querySelectorAll(".nav-item[data-tab]").forEach((btn) => {
       btn.addEventListener("click", () => {
@@ -1250,10 +2589,27 @@
       });
     });
 
-    el("searchInput").addEventListener("input", (e) => {
+    const searchInput = el("searchInput");
+    const clearBtn = el("btnSearchClear");
+    searchInput.addEventListener("input", (e) => {
       state.searchQuery = e.target.value || "";
+      clearBtn.classList.toggle("hidden", state.searchQuery.length === 0);
       renderHome();
     });
+    clearBtn.addEventListener("click", () => {
+      state.searchQuery = "";
+      searchInput.value = "";
+      clearBtn.classList.add("hidden");
+      searchInput.focus();
+      renderHome();
+    });
+
+    // Hover-over-chrome HUD protection so controls never vanish underneath user's cursor!
+    for (const id of ["playerTopStrip", "centerCluster", "playerBottom"]) {
+      const node = el(id);
+      node.addEventListener("pointerenter", () => post({ type: "set_pointer_over_controls", over: true }));
+      node.addEventListener("pointerleave", () => post({ type: "set_pointer_over_controls", over: false }));
+    }
 
     // Player top bar
     el("btnBackHome").addEventListener("click", () => setMode("home"));
@@ -1278,12 +2634,12 @@
       showOsd(`+${step}s`);
     });
 
-    // Click video area -> toggle play/pause; double-click -> fullscreen
+    // Click video area -> toggle play/pause; double-click -> fullscreen; right-click -> cinema context menu!
     let clickTimer = null;
     el("videoHitArea").addEventListener("click", (e) => {
       if (e.target !== el("videoHitArea") && e.target !== el("centerCluster")) return;
-      if (state.activePopover) {
-        closePopovers();
+      if (UI.PopoverManager.isOpen()) {
+        UI.PopoverManager.close(false);
         return;
       }
       if (clickTimer) {
@@ -1296,6 +2652,67 @@
           post({ type: "toggle_play_pause" });
         }, 210);
       }
+    });
+
+    el("videoHitArea").addEventListener("contextmenu", (e) => {
+      e.preventDefault();
+      const playing = state.snapshot && state.snapshot.state === "playing";
+      UI.ContextMenu.open(e.clientX, e.clientY, [
+        {
+          icon: playing ? "pause" : "play",
+          label: playing ? "Pause" : "Play",
+          shortcut: "Space",
+          onSelect: () => post({ type: "toggle_play_pause" }),
+        },
+        {
+          icon: state.isFullscreen ? "fullscreenExit" : "fullscreenEnter",
+          label: state.isFullscreen ? "Exit fullscreen" : "Fullscreen",
+          shortcut: "F",
+          onSelect: () => post({ type: "toggle_fullscreen" }),
+        },
+        {
+          icon: "pip",
+          label: state.isPip ? "Exit mini-window" : "Mini-window (Always on top)",
+          shortcut: "P",
+          onSelect: () => post({ type: "toggle_pip" }),
+        },
+        { separator: true },
+        {
+          icon: "subtitles",
+          label: "Subtitles...",
+          onSelect: () => UI.PopoverManager.open("popoverSubtitles", el("btnSubtitles")),
+        },
+        {
+          icon: "audio",
+          label: "Audio tracks...",
+          onSelect: () => UI.PopoverManager.open("popoverAudio", el("btnAudio")),
+        },
+        {
+          icon: "queue",
+          label: state.queueOpen ? "Hide play queue" : "Show play queue",
+          shortcut: "Q",
+          onSelect: () => setQueueOpen(!state.queueOpen),
+        },
+        { separator: true },
+        {
+          icon: "camera",
+          label: "Save frame screenshot",
+          shortcut: "S",
+          onSelect: () => post({ type: "take_screenshot" }),
+        },
+        {
+          icon: "info",
+          label: "Media information",
+          shortcut: "I",
+          onSelect: openMediaInfoModal,
+        },
+        {
+          icon: "settings",
+          label: "Settings",
+          shortcut: "Ctrl+,",
+          onSelect: () => openSettingsModal(),
+        },
+      ]);
     });
 
     el("videoHitArea").addEventListener(
@@ -1315,52 +2732,66 @@
     // Bottom toolbar
     el("timeRemaining").addEventListener("click", () => {
       state.showRemaining = !state.showRemaining;
-      renderPlayer();
+      renderPlaybackTick();
     });
-    el("btnVolume").addEventListener("click", () => togglePopover("popoverVolume"));
+    el("btnVolume").addEventListener("click", () => UI.PopoverManager.open("popoverVolume", el("btnVolume")));
     el("btnPopMute").addEventListener("click", () => post({ type: "toggle_mute" }));
-    el("volumeSlider").addEventListener("input", (e) => {
-      post({ type: "set_volume", volume: Number(e.target.value) });
+    el("btnSpeed").addEventListener("click", () => UI.PopoverManager.open("popoverSpeed", el("btnSpeed")));
+    el("btnSpeedReset").addEventListener("click", () => {
+      post({ type: "set_speed", speed: 1.0 });
+      showOsd("Speed 1×");
     });
-    el("btnSpeed").addEventListener("click", () => togglePopover("popoverSpeed"));
+    el("btnSpeedStepDown").addEventListener("click", () => post({ type: "step_speed", delta: -0.1 }));
+    el("btnSpeedStepUp").addEventListener("click", () => post({ type: "step_speed", delta: 0.1 }));
+
     el("btnPrevTrack").addEventListener("click", () => post({ type: "previous_track" }));
     el("btnNextTrack").addEventListener("click", () => post({ type: "next_track" }));
-    el("btnSubtitles").addEventListener("click", () => togglePopover("popoverSubtitles"));
-    el("btnAudio").addEventListener("click", () => togglePopover("popoverAudio"));
+    el("btnSubtitles").addEventListener("click", () => UI.PopoverManager.open("popoverSubtitles", el("btnSubtitles")));
+    el("btnAudio").addEventListener("click", () => UI.PopoverManager.open("popoverAudio", el("btnAudio")));
     el("btnQueue").addEventListener("click", () => setQueueOpen(!state.queueOpen));
     el("btnCloseQueue").addEventListener("click", () => setQueueOpen(false));
     el("btnPip").addEventListener("click", () => post({ type: "toggle_pip" }));
-    el("btnMore").addEventListener("click", () => togglePopover("popoverMore"));
+    el("btnMore").addEventListener("click", () => UI.PopoverManager.open("popoverMore", el("btnMore")));
 
-    // Delay controls
+    // Delay controls + Reset
     el("btnSubDelayMinus").addEventListener("click", () => post({ type: "adjust_subtitle_delay", delta_ms: -100 }));
     el("btnSubDelayPlus").addEventListener("click", () => post({ type: "adjust_subtitle_delay", delta_ms: 100 }));
+    el("btnSubDelayReset").addEventListener("click", () => post({ type: "reset_subtitle_delay" }));
     el("btnLoadExternalSub").addEventListener("click", () => {
-      closePopovers();
+      UI.PopoverManager.close(false);
       post({ type: "pick_subtitle_file" });
     });
     el("btnAudioDelayMinus").addEventListener("click", () => post({ type: "adjust_audio_delay", delta_ms: -50 }));
     el("btnAudioDelayPlus").addEventListener("click", () => post({ type: "adjust_audio_delay", delta_ms: 50 }));
+    el("btnAudioDelayReset").addEventListener("click", () => post({ type: "reset_audio_delay" }));
 
-    // More menu actions
+    // More menu actions + inline Aspect/Chapters expanders
     el("btnMoreInfo").addEventListener("click", openMediaInfoModal);
     el("btnMoreShot").addEventListener("click", () => {
-      closePopovers();
+      UI.PopoverManager.close(false);
       post({ type: "take_screenshot" });
     });
     el("btnMoreAspect").addEventListener("click", () => {
-      const cur = (state.snapshot && state.snapshot.aspect_ratio) || "auto";
-      const idx = ASPECTS.indexOf(cur);
-      const next = ASPECTS[(idx + 1) % ASPECTS.length];
-      post({ type: "set_aspect_ratio", aspect: next });
-      showOsd(`Aspect ${next === "auto" ? "Auto" : next}`);
+      const panel = el("moreAspectPanel");
+      const open = panel.classList.contains("hidden");
+      panel.classList.toggle("hidden", !open);
+      el("btnMoreAspect").setAttribute("aria-expanded", open ? "true" : "false");
+      UI.PopoverManager.repositionActive();
+    });
+    el("btnMoreChapters").addEventListener("click", () => {
+      const panel = el("moreChaptersPanel");
+      const open = panel.classList.contains("hidden");
+      panel.classList.toggle("hidden", !open);
+      el("btnMoreChapters").setAttribute("aria-expanded", open ? "true" : "false");
+      UI.PopoverManager.repositionActive();
     });
     el("btnMoreOpenUrl").addEventListener("click", openUrlModal);
     el("btnMoreFullscreen").addEventListener("click", () => {
-      closePopovers();
+      UI.PopoverManager.close(false);
       post({ type: "toggle_fullscreen" });
     });
-    el("btnMoreSettings").addEventListener("click", openSettingsModal);
+    el("btnMoreShortcuts").addEventListener("click", openShortcutsModal);
+    el("btnMoreSettings").addEventListener("click", () => openSettingsModal());
 
     // Queue drawer actions
     el("btnQueueShuffle").addEventListener("click", () => post({ type: "toggle_shuffle" }));
@@ -1370,6 +2801,7 @@
     el("btnQueueClear").addEventListener("click", () => post({ type: "clear_queue" }));
 
     // Error card actions
+    el("btnErrorRetry").addEventListener("click", () => post({ type: "retry_current" }));
     el("btnErrorOpenOther").addEventListener("click", () => post({ type: "pick_files" }));
     el("btnErrorBack").addEventListener("click", () => setMode("home"));
 
@@ -1386,6 +2818,7 @@
     switch (msg.type) {
       case "bootstrap":
         state.settings = msg.settings;
+        state.associationsRegistered = Boolean(msg.associations_registered);
         state.recent = msg.recent || [];
         state.library = msg.library || [];
         state.playlists = msg.playlists || [];
@@ -1395,7 +2828,18 @@
         applyVisualSettings(state.settings);
         if (msg.initial_mode) setMode(msg.initial_mode);
         renderHome();
-        renderPlayer();
+        renderPlaybackTick();
+        break;
+      case "settings_synced":
+        state.settings = msg.settings;
+        state.associationsRegistered = Boolean(msg.associations_registered);
+        applyVisualSettings(state.settings);
+        if (state.modalKind === "settings") renderSettingsModal();
+        if (state.mode === "home" && state.homeTab === "library") renderHome();
+        break;
+      case "library_scan_state":
+        state.libraryScanning = Boolean(msg.scanning);
+        if (state.mode === "home" && state.homeTab === "library") renderHome();
         break;
       case "state":
         state.snapshot = msg.snapshot;
@@ -1403,11 +2847,11 @@
         if (msg.switch_to_player && state.mode !== "player") {
           setMode("player");
         }
-        renderPlayer();
+        renderPlaybackTick();
         break;
       case "telemetry":
         state.telemetry = msg.telemetry;
-        renderPlayer();
+        renderPlaybackTick();
         if (state.modalKind === "info") renderMediaInfoModal();
         break;
       case "home_data":
@@ -1420,7 +2864,7 @@
       case "window_state":
         state.isFullscreen = Boolean(msg.fullscreen);
         state.isPip = Boolean(msg.pip);
-        renderPlayer();
+        renderPlaybackTick();
         break;
       case "osd":
         showOsd(msg.text || "");
@@ -1429,6 +2873,7 @@
         if (msg.notification.kind === "resume_available") {
           const pos = msg.notification.position_ms;
           pushToast(`Resume from ${fmtTime(pos)}?`, {
+            resume: true,
             actionLabel: "Resume",
             ttlMs: 9000,
             onAction: () => post({ type: "seek_absolute_ms", position_ms: pos }),
@@ -1442,6 +2887,12 @@
       case "open_modal":
         if (msg.modal === "info") openMediaInfoModal();
         else if (msg.modal === "settings") openSettingsModal();
+        else if (msg.modal === "settings:playback") openSettingsModal("playback");
+        else if (msg.modal === "settings:tracks") openSettingsModal("tracks");
+        else if (msg.modal === "settings:engine") openSettingsModal("engine");
+        else if (msg.modal === "settings:system") openSettingsModal("system");
+        else if (msg.modal === "url") openUrlModal();
+        else if (msg.modal === "shortcuts") openShortcutsModal();
         else if (msg.modal === "queue") setQueueOpen(true);
         break;
     }

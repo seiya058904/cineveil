@@ -726,6 +726,7 @@ impl<B: PlaybackBackend> PlayerController<B> {
                             subtitle: current.media.subtitle_caption.clone(),
                             last_played_unix_ms: now_unix_ms(),
                             media_record: Some(rec),
+                            duration_ms: self.duration_ms,
                             resume_position_ms: self
                                 .progress
                                 .get_position_ms(&current.media.location),
@@ -910,6 +911,7 @@ impl<B: PlaybackBackend> PlayerController<B> {
                     subtitle: origin.subtitle.clone(),
                     last_played_unix_ms: now_unix_ms(),
                     media_record: None,
+                    duration_ms: 0,
                     resume_position_ms: 0,
                 }
             } else {
@@ -921,6 +923,7 @@ impl<B: PlaybackBackend> PlayerController<B> {
                     subtitle: current.media.subtitle_caption.clone(),
                     last_played_unix_ms: now_unix_ms(),
                     media_record: None,
+                    duration_ms: self.duration_ms,
                     resume_position_ms: self.progress.get_position_ms(&current.media.location),
                 }
             };

@@ -52,6 +52,7 @@ use wry::{Theme, WebContext, WebView, WebViewBuilder, WebViewBuilderExtWindows};
 const INDEX_HTML: &str = include_str!("../ui/index.html");
 const TOKENS_CSS: &str = include_str!("../ui/tokens.css");
 const STYLES_CSS: &str = include_str!("../ui/styles.css");
+const COMPONENTS_JS: &str = include_str!("../ui/components.js");
 const APP_JS: &str = include_str!("../ui/app.js");
 
 #[derive(Debug)]
@@ -387,6 +388,10 @@ fn main() {
             let (body, mime): (&[u8], &str) = match path {
                 "/tokens.css" => (TOKENS_CSS.as_bytes(), "text/css; charset=utf-8"),
                 "/styles.css" => (STYLES_CSS.as_bytes(), "text/css; charset=utf-8"),
+                "/components.js" => (
+                    COMPONENTS_JS.as_bytes(),
+                    "application/javascript; charset=utf-8",
+                ),
                 "/app.js" => (APP_JS.as_bytes(), "application/javascript; charset=utf-8"),
                 _ => (INDEX_HTML.as_bytes(), "text/html; charset=utf-8"),
             };
@@ -1751,22 +1756,24 @@ mod security_and_ui_guards {
 
     #[test]
     fn frontend_assets_contain_zero_xss_sinks_or_network_telemetry_calls() {
-        for forbidden in [
-            "innerHTML",
-            "outerHTML",
-            "insertAdjacentHTML",
-            "document.write",
-            "eval(",
-            "new Function",
-            "fetch(",
-            "XMLHttpRequest",
-            "WebSocket",
-            "navigator.sendBeacon",
-        ] {
-            assert!(
-                !APP_JS.contains(forbidden),
-                "forbidden sink or network call `{forbidden}` found in app.js"
-            );
+        for script in [COMPONENTS_JS, APP_JS] {
+            for forbidden in [
+                "innerHTML",
+                "outerHTML",
+                "insertAdjacentHTML",
+                "document.write",
+                "eval(",
+                "new Function",
+                "fetch(",
+                "XMLHttpRequest",
+                "WebSocket",
+                "navigator.sendBeacon",
+            ] {
+                assert!(
+                    !script.contains(forbidden),
+                    "forbidden sink or network call `{forbidden}` found in embedded JS"
+                );
+            }
         }
         for asset in [INDEX_HTML, TOKENS_CSS, STYLES_CSS] {
             for forbidden in [
@@ -1779,6 +1786,29 @@ mod security_and_ui_guards {
                 assert!(
                     !asset.contains(forbidden),
                     "external network asset `{forbidden}` forbidden in offline UI"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn frontend_contains_zero_generic_html_form_controls() {
+        for forbidden in ["<select", "type=\"range\"", "type=\"search\""] {
+            assert!(
+                !INDEX_HTML.contains(forbidden),
+                "generic browser form control `{forbidden}` forbidden in index.html"
+            );
+        }
+        for script in [COMPONENTS_JS, APP_JS] {
+            for forbidden in [
+                "createElement(\"select\")",
+                "createElement('select')",
+                "type = \"range\"",
+                "type = \"search\"",
+            ] {
+                assert!(
+                    !script.contains(forbidden),
+                    "generic browser form control `{forbidden}` forbidden in embedded JS"
                 );
             }
         }
