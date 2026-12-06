@@ -21,10 +21,85 @@ use windows_sys::Win32::System::Power::{
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     CS_HREDRAW, CS_VREDRAW, CreateWindowExW, DefWindowProcW, DestroyWindow, GWLP_HWNDPARENT,
-    GetClientRect, GetWindowRect, HWND_BOTTOM, HWND_TOP, PW_RENDERFULLCONTENT, RegisterClassW,
-    SW_HIDE, SW_SHOWNA, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SetWindowLongPtrW, SetWindowPos,
-    ShowWindow, WNDCLASSW, WS_CHILD, WS_CLIPSIBLINGS, WS_EX_NOPARENTNOTIFY, WS_VISIBLE,
+    GetClientRect, GetWindowRect, HWND_BOTTOM, HWND_TOP, MSG, PBT_APMSUSPEND, PW_RENDERFULLCONTENT,
+    RegisterClassW, SW_HIDE, SW_SHOWNA, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SetWindowLongPtrW,
+    SetWindowPos, ShowWindow, WM_APPCOMMAND, WM_DISPLAYCHANGE, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN,
+    WM_MOUSEMOVE, WM_POWERBROADCAST, WNDCLASSW, WS_CHILD, WS_CLIPSIBLINGS, WS_EX_NOPARENTNOTIFY,
+    WS_VISIBLE,
 };
+
+// Standard WinUser.h `WM_APPCOMMAND` command IDs (`GET_APPCOMMAND_LPARAM`).
+const APPCOMMAND_VOLUME_MUTE: u32 = 8;
+const APPCOMMAND_VOLUME_DOWN: u32 = 9;
+const APPCOMMAND_VOLUME_UP: u32 = 10;
+const APPCOMMAND_MEDIA_NEXTTRACK: u32 = 11;
+const APPCOMMAND_MEDIA_PREVIOUSTRACK: u32 = 12;
+const APPCOMMAND_MEDIA_STOP: u32 = 13;
+const APPCOMMAND_MEDIA_PLAY_PAUSE: u32 = 14;
+const APPCOMMAND_MEDIA_PLAY: u32 = 46;
+const APPCOMMAND_MEDIA_PAUSE: u32 = 47;
+
+/// System-level Windows event parsed from `tao::platform::windows::EventLoopBuilderExtWindows::with_msg_hook`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NativeSystemEvent {
+    WakeOverlay,
+    VideoClick,
+    VideoDoubleClick,
+    MediaPlayPause,
+    MediaPlay,
+    MediaPause,
+    MediaStop,
+    MediaNext,
+    MediaPrevious,
+    VolumeMute,
+    VolumeUp,
+    VolumeDown,
+    SystemSuspending,
+    DisplayChanged,
+}
+
+/// Inspect a raw Win32 `MSG*` pointer from `tao`'s message hook for media keys,
+/// power suspension, display changes, and hidden-overlay pointer wake events on `main_hwnd`.
+///
+/// # Safety
+/// `msg_ptr` must be a valid pointer to a Win32 `MSG` struct provided by `tao`'s `with_msg_hook`.
+pub unsafe fn classify_win32_msg(
+    msg_ptr: *const std::ffi::c_void,
+    main_hwnd: isize,
+) -> Option<NativeSystemEvent> {
+    if msg_ptr.is_null() {
+        return None;
+    }
+    // SAFETY: Caller guarantees `msg_ptr` points to a valid Win32 `MSG` struct.
+    let msg = unsafe { &*msg_ptr.cast::<MSG>() };
+    let target_is_main = msg.hwnd as isize == main_hwnd;
+
+    match msg.message {
+        WM_POWERBROADCAST if msg.wParam == PBT_APMSUSPEND as usize => {
+            Some(NativeSystemEvent::SystemSuspending)
+        }
+        WM_DISPLAYCHANGE => Some(NativeSystemEvent::DisplayChanged),
+        WM_APPCOMMAND => {
+            let cmd = ((msg.lParam >> 16) & 0x0FFF) as u32;
+            match cmd {
+                APPCOMMAND_MEDIA_PLAY_PAUSE => Some(NativeSystemEvent::MediaPlayPause),
+                APPCOMMAND_MEDIA_PLAY => Some(NativeSystemEvent::MediaPlay),
+                APPCOMMAND_MEDIA_PAUSE => Some(NativeSystemEvent::MediaPause),
+                APPCOMMAND_MEDIA_STOP => Some(NativeSystemEvent::MediaStop),
+                APPCOMMAND_MEDIA_NEXTTRACK => Some(NativeSystemEvent::MediaNext),
+                APPCOMMAND_MEDIA_PREVIOUSTRACK => Some(NativeSystemEvent::MediaPrevious),
+                APPCOMMAND_VOLUME_MUTE => Some(NativeSystemEvent::VolumeMute),
+                APPCOMMAND_VOLUME_UP => Some(NativeSystemEvent::VolumeUp),
+                APPCOMMAND_VOLUME_DOWN => Some(NativeSystemEvent::VolumeDown),
+                _ => None,
+            }
+        }
+        WM_MOUSEMOVE if target_is_main => Some(NativeSystemEvent::WakeOverlay),
+        WM_LBUTTONDOWN if target_is_main => Some(NativeSystemEvent::VideoClick),
+        WM_LBUTTONDBLCLK if target_is_main => Some(NativeSystemEvent::VideoDoubleClick),
+        _ => None,
+    }
+}
 
 fn wide_null(s: &str) -> Vec<u16> {
     OsStr::new(s)

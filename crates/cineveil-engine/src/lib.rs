@@ -278,6 +278,7 @@ impl MpvEngine {
             let _ = ctx.set_option_string("tone-mapping", "bt.2390");
             let _ = ctx.set_option_string("sub-auto", "no"); // Cineveil owns subtitle discovery
             let _ = ctx.set_option_string("sub-font", "Segoe UI");
+            let _ = ctx.set_option_string("sub-margin-y", "56");
         } else {
             // Headless probe mode: still decode frames so hwdec / codec / track / seek paths are exercised.
             let _ = ctx.set_option_string("hwdec", &config.hwdec);

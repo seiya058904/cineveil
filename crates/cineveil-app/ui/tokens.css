@@ -1,0 +1,91 @@
+/* Cineveil Design System Tokens
+ * Grounded in the cinematic screening-room aesthetic:
+ * cool teal-charcoal near-black chrome, restrained hairline borders,
+ * singular warm projection-lamp amber accent, zero SaaS clutter.
+ */
+
+:root {
+  color-scheme: dark;
+  /* Core Palette (6 named values) */
+  --cv-void: #0d1216;
+  --cv-slate-shell: #1a2228;
+  --cv-slate-elevated: #222c34;
+  --cv-chip-dark: #13191e;
+  --cv-ink: #e8eef3;
+  --cv-ink-muted: #93a2ae;
+  --cv-ink-subtle: #697987;
+  --cv-amber: #f3c43c;
+
+  /* Translucent Glass Layers (Full Mode default) */
+  --cv-glass-orb-bg: rgba(19, 26, 32, 0.56);
+  --cv-glass-orb-hover: rgba(28, 38, 46, 0.72);
+  --cv-glass-orb-rim: rgba(255, 255, 255, 0.22);
+  --cv-glass-bar-bg: rgba(25, 33, 39, 0.90);
+  --cv-glass-panel-bg: rgba(24, 32, 38, 0.92);
+  --cv-glass-popover-bg: rgba(26, 35, 42, 0.96);
+  --cv-glass-blur: 18px;
+  --cv-border-hairline: rgba(255, 255, 255, 0.075);
+  --cv-border-strong: rgba(255, 255, 255, 0.14);
+  --cv-amber-soft: rgba(243, 196, 60, 0.16);
+  --cv-amber-rim: rgba(243, 196, 60, 0.36);
+  --cv-danger: #e56b6f;
+  --cv-danger-soft: rgba(229, 107, 111, 0.16);
+
+  /* Typography */
+  --cv-font-sans: "Segoe UI Variable Text", "Segoe UI", system-ui, -apple-system, sans-serif;
+  --cv-font-display: "Segoe UI Variable Display", "Segoe UI", system-ui, sans-serif;
+
+  /* Radii & Spacing */
+  --cv-radius-sm: 8px;
+  --cv-radius-md: 12px;
+  --cv-radius-lg: 16px;
+  --cv-radius-pill: 999px;
+
+  /* Motion (interruptible, calm, never bouncy) */
+  --cv-ease: cubic-bezier(0.22, 1, 0.36, 1);
+  --cv-dur-fast: 130ms;
+  --cv-dur-base: 210ms;
+  --cv-dur-slow: 280ms;
+
+  /* Layout Dimensions */
+  --cv-toolbar-h: 58px;
+  --cv-rail-w: 224px;
+  --cv-drawer-w: 344px;
+}
+
+/* Low-cost glass fallback: Reduced */
+:root[data-glass="reduced"] {
+  --cv-glass-orb-bg: rgba(19, 26, 32, 0.78);
+  --cv-glass-orb-hover: rgba(30, 40, 48, 0.90);
+  --cv-glass-bar-bg: rgba(25, 33, 39, 0.96);
+  --cv-glass-panel-bg: rgba(24, 32, 38, 0.97);
+  --cv-glass-popover-bg: rgba(26, 35, 42, 0.98);
+  --cv-glass-blur: 0px;
+}
+
+/* Zero-blur opaque fallback: Solid */
+:root[data-glass="solid"] {
+  --cv-glass-orb-bg: #182026;
+  --cv-glass-orb-hover: #24303a;
+  --cv-glass-bar-bg: #1a2228;
+  --cv-glass-panel-bg: #1a2228;
+  --cv-glass-popover-bg: #202a32;
+  --cv-glass-blur: 0px;
+}
+
+/* Reduced motion honors both OS preference and explicit Cineveil setting */
+@media (prefers-reduced-motion: reduce) {
+  *, *::before, *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+  }
+}
+
+:root[data-reduced-motion="true"] *,
+:root[data-reduced-motion="true"] *::before,
+:root[data-reduced-motion="true"] *::after {
+  animation-duration: 0.01ms !important;
+  animation-iteration-count: 1 !important;
+  transition-duration: 0.01ms !important;
+}
