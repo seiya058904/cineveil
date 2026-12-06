@@ -12,7 +12,8 @@
 
 <p>
   <strong>A quiet cinema player for Windows.</strong><br />
-  Native <code>libmpv</code> GPU playback paired with translucent Obsidian Glass controls that vanish while you watch — 100% offline.
+  Native <code>libmpv</code> GPU playback paired with translucent Obsidian Glass controls<br />
+  that vanish while you watch — 100% offline.
 </p>
 
 <p>
