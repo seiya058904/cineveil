@@ -1,54 +1,145 @@
-# Cineveil
+<p align="center">
+  <img src="assets/cineveil-icon.svg" alt="Cineveil" width="76" height="76" />
+</p>
 
-**Cineveil** is a lightweight, cinematic, Windows-first desktop media player written in Rust.
+<h1 align="center">Cineveil</h1>
 
-Designed around an uncluttered screening-room aesthetic, Cineveil pairs native hardware-accelerated GPU playback (`libmpv` `vo=gpu-next` + `d3d11va`) with a restrained, translucent DirectComposition HUD that disappears completely during playback—leaving unobstructed video with zero UI compositing overhead.
+<p align="center">
+  <strong>A lightweight, cinematic, 100% offline Windows media player written in Rust.</strong>
+</p>
 
-> **100% Offline & Private** — Zero telemetry, zero accounts, zero auto-updaters, zero background services.
->
-> **Independent Project** — Cineveil is an independent open-source media player licensed under **GPL-3.0-or-later**. It is architecturally inspired by the open-source [Screenbox](https://github.com/huynhsontung/Screenbox) player, with its own independent Rust codebase, brand identity, and visual design, and is not affiliated with or endorsed by the Screenbox project.
+<p align="center">
+  Windows 10 / 11 x64 &nbsp;·&nbsp; Native <code>libmpv</code> (<code>gpu-next</code> + <code>d3d11va</code>) &nbsp;·&nbsp; Obsidian Cinema Glass HUD &nbsp;·&nbsp; Portable ZIP &nbsp;·&nbsp; GPL-3.0-or-later
+</p>
+
+<p align="center">
+  <a href="https://github.com/seiya058904/cineveil/releases/latest"><strong>Download Windows x64 Portable (v0.2.0)</strong></a>
+  &nbsp;·&nbsp;
+  <a href="docs/USER_GUIDE.md">User Guide</a>
+  &nbsp;·&nbsp;
+  <a href="docs/PERFORMANCE_REPORT.md">Benchmarks</a>
+  &nbsp;·&nbsp;
+  <a href="docs/BUILD_AND_REPRODUCE.md">Build from Source</a>
+  &nbsp;·&nbsp;
+  <a href="CHANGELOG.md">Changelog</a>
+</p>
 
 ---
 
-## Visual Overview
+**Cineveil** pairs native hardware-accelerated GPU playback (`libmpv` `vo=gpu-next` + `d3d11va`) with a restrained **Obsidian Cinema Glass** DirectComposition HUD that fades away smoothly during playback—leaving unobstructed video with **`0.0 ms` WebView2 CPU overhead** and **`0` dropped frames** on 4K 10-bit HEVC.
+
+> **100% Offline & Private** — Zero telemetry, zero accounts, zero network requests from the UI, zero auto-updaters, zero background services.
+>
+> **Independent Open-Source Project** — Licensed under **GPL-3.0-or-later**. Cineveil is architecturally inspired by the open-source [Screenbox](https://github.com/huynhsontung/Screenbox) media player, with an independent Rust codebase, original brand mark, and cinema-first visual design. It is not affiliated with or endorsed by the Screenbox project.
+
+---
+
+## Visual Tour
 
 ### Immersive Cinema Player HUD
 ![Cineveil Player HUD](docs/screenshots/cineveil-player-hud.png)
 
-### Home & Cached Video Posters
+### Screening Room Home & Floating Mini-Player Dock
 ![Cineveil Home Recent](docs/screenshots/cineveil-home-recent.png)
 
-### Restrained Settings & Accessibility Controls
+### Categorized Settings & Custom Accessible Controls
 ![Cineveil Settings](docs/screenshots/cineveil-settings.png)
 
+### Serene Audio-Only Studio Stage
+![Cineveil Audio Studio Stage](docs/screenshots/cineveil-audio-stage.png)
+
 ---
 
-## Key Features
+## Highlights
 
 - **Native GPU Playback (`libmpv` `vo=gpu-next` + `d3d11va`)**: Smooth hardware-accelerated decoding for H.264, 4K HEVC 10-bit, AV1, and HDR10 PQ content with automatic `vo=gpu` fallback and `libplacebo` BT.2390 tone-mapping.
-- **Unobstructed Cinema HUD**: Centered translucent glass transport orbs (`-10s`, `Play/Pause`, `+10s`), floating timeline scrubber with chapter markers and hover preview tooltips, warm-amber active subtitle/speed accents, and automatic overlay hide (`SW_HIDE`) so zero UI IPC or GPU compositing runs while watching.
+- **Obsidian Cinema Glass & Zero-Overhead Hidden HUD**:
+  - Calibrated dark screening-room palette with specular rims, protective bottom scrim, and three instant material modes (**Full**, **Reduced**, **Solid**) plus Windows `prefers-contrast: more` and **Reduce Motion** support.
+  - Zero generic browser form controls (`CvSelect`, `CvSegmented`, `CvSwitch`, `CvSlider`, custom dark context menus, dynamic above-scrubber popovers, focus-trapped modals).
+  - Smooth 230 ms delayed `SW_HIDE` (immediately interruptible on any mouse move, wheel scroll, click, or keypress) removes the UI overlay completely during playback.
+- **Responsive, Tactile Playback Ergonomics**:
+  - Generation-fenced `SeekCompleted` synchronization prevents scrubber snap-back; cumulative seek OSD deltas (`+10s`, `+20s`, ...); press-and-hold `Space` for temporary `2×` / `4×` boost; single-frame stepping (`,` / `.`).
+  - Aspect-preserving, monitor-clamped window size presets (`Alt+1–4`, `Ctrl+−/=`), `"Fill"` zoom-to-fill aspect mode, quick subtitle (`C`) & audio (`A`) cycling, chapter stepping (`[` / `]`), and `Ctrl+V` clipboard path/URL paste.
+  - Serene Audio-Only studio backdrop for lossless/music files (`.flac`, `.mp3`, `.wav`, `.opus`, `.m4a`).
 - **Complete Daily Workflows**:
-  - Multi-track audio & subtitle switching, audio/subtitle delay adjustments, hot drag-and-drop external subtitles (`.srt`, `.ass`, `.ssa`, `.vtt`, `.sub`, `.idx`, `.sup`), and sibling subtitle auto-discovery.
-  - Play Queue drawer with deterministic Fisher-Yates shuffle/restore, Repeat (`Off` / `List` / `One`), optional neighboring folder auto-enqueue, and durable saved playlists.
-  - Resume playback across restarts (`>60s` media), Recent history with bounded on-disk LRU video thumbnails (`64 MiB` / `256` files, zero FFmpeg runtime needed), and on-demand cancellable folder library scanning.
-- **Windows 11 Desktop Ergonomics**: Native DWM dark chrome, Windows Snap, crisp high-DPI scaling (verified at 4K 175% DPI), native file/folder dialogs, drag-and-drop, hardware media keys (`WM_APPCOMMAND`), sleep/suspend auto-pause & flush (`WM_POWERBROADCAST`), display keep-awake during active video playback, Always-on-Top Picture-in-Picture mini window, frame screenshots, per-user `HKCU` file associations (no admin required), and self-contained Portable Mode.
-- **Accessibility & Low-Cost Fallbacks**: Full keyboard navigation, ARIA labels, `Full` / `Reduced` / `Solid` glass modes, and `prefers-reduced-motion` support.
+  - Multi-track audio/subtitle switching, audio (`±50 ms`) & subtitle (`±100 ms`) sync with one-click reset, hot drag-and-drop external subtitles (`.srt`, `.ass`, `.ssa`, `.vtt`, `.sub`, `.idx`, `.sup`), and sibling auto-discovery.
+  - Slide-over Play Queue with reordering, deterministic Fisher-Yates shuffle/restore, Repeat (`Off` / `All` / `One`), optional neighboring-file auto-enqueue, and durable SQLite playlists with row-by-row corruption salvage.
+  - Bounded on-disk LRU thumbnail cache (`64 MiB` / `256` files, zero external FFmpeg binary required), frame screenshots (`S`) with one-click native **Show in folder**, and reversible per-user `HKCU` Windows Explorer **Open with** registration (no admin rights required).
+- **Security & Privacy Hardened**:
+  - Mechanically enforced zero `innerHTML`/`eval`/`fetch`/`WebSocket` in UI, zero `Command::new` shell invocations across the workspace, strict 16-hex thumbnail route validation, CWD-safe `libmpv-2.dll` path resolution, and zero `unsafe` in `cineveil-core`.
 
 ---
 
-## Measured Performance (Windows 11 x64, 4K 175% DPI)
+## Measured Performance (`v0.2.0` vs `v0.1.0` Interleaved A/B)
 
-Measured on AMD Ryzen 7 9700X + Radeon RX 7900 XT using [scripts/bench_cineveil.ps1](scripts/bench_cineveil.ps1) and `stage5_stress` (full methodology in [docs/PERFORMANCE_REPORT.md](docs/PERFORMANCE_REPORT.md)):
+Measured on Windows 11 x64 (`3840×2160 @ 175% DPI`, AMD Ryzen 7 9700X, Radeon RX 7900 XT) via strict interleaved A/B pairs on identical 4K HEVC 10-bit media (full data & methodology in [docs/PERFORMANCE_REPORT.md](docs/PERFORMANCE_REPORT.md)):
 
-| Metric | Measured Result |
+| Metric | `v0.1.0` Median | `v0.2.0` Median | Notes |
+| :--- | ---: | ---: | :--- |
+| Native Window + Engine Init (`N=5`) | `278.51 ms` | **`275.75 ms`** | p95 `277.88 ms` (`-2.76 ms`) |
+| **4K HEVC 10-bit First Frame (`N=5`)** | `493.36 ms` | **`488.79 ms`** | p95 `491.98 ms` (`-4.57 ms`) |
+| Playing 4K (HUD hidden, `N=3`) — Dropped / WebView2 CPU | `0` / `0.0 ms` | **`0`** / **`0.0 ms`** | `overlay_hidden = true` (`3/3`) |
+| Playing 4K (HUD hidden, `N=3`) — Total Process-Tree WS | `523.78 MB` | **`519.11 MB`** | **`-4.67 MB`** (`192.4 MB` app + `326.7 MB` WV2) |
+| Paused 4K (`N=3`) — Total Process-Tree WS / WV2 CPU | `523.57 MB` / `15.6 ms` | **`514.18 MB`** / **`0.0 ms`** | **`-9.39 MB`** |
+| Idle Home (`N=3`) — Total Process-Tree WS / WV2 CPU | `377.16 MB` / `15.6 ms` | **`364.82 MB`** / **`0.0 ms`** | **`-12.34 MB`** |
+| End-to-End 4K `SeekCompleted` (`N=20` seeks) | — | **`214.63 ms`** | min `51.52 ms`, p95 `306.79 ms`; async dispatch `0.002 ms` |
+| Stripped Release Binary (`cineveil.exe`) | `5.16 MiB` | **`5.45 MiB`** | Thin LTO, embeds full offline UI + SQLite |
+
+### Honest Verification Boundaries
+- **HDR Pass-Through**: 4K 10-bit PQ BT.2020 HDR10 decoding and `libplacebo` BT.2390 tone-mapping (`target-colorspace-hint=yes`) are verified with `0` dropped frames; physical HDR monitor pass-through output was not verified on the test host.
+- **Display Scaling**: Verified live at native `175%` DPI (`3840×2160`) across responsive bounds `420×260`–`4K`; independent OS DPI switches (`100%/125%/150%/200%`) were not individually exercised on this single monitor.
+- **Scope**: Xbox/gamepad UI, Chromecast/DLNA casting, wallpaper/audio visualizers, auto-updaters, and full WinRT SMTC metadata publishing are intentionally out of scope for `v0.2.0` (see [docs/FEATURE_MATRIX.md](docs/FEATURE_MATRIX.md) and [docs/refinement/UPSTREAM_PARITY.md](docs/refinement/UPSTREAM_PARITY.md)).
+
+---
+
+## Quick Start
+
+### System Requirements
+- **Windows 11 x64** (ready out of the box) or **Windows 10 x64** with [Microsoft Edge WebView2 Evergreen Runtime](https://developer.microsoft.com/en-us/microsoft-edge/webview2/) installed.
+- Direct3D 11 compatible GPU (automatic `vo=gpu` and software decode fallbacks included).
+
+### Portable Release
+1. Download `Cineveil-0.2.0-windows-x64-portable.zip` (and `SHA256SUMS.txt`) from [**GitHub Releases**](https://github.com/seiya058904/cineveil/releases/latest).
+2. Verify integrity if desired (`Get-FileHash Cineveil-0.2.0-windows-x64-portable.zip -Algorithm SHA256`) and extract to any folder.
+3. Run `cineveil.exe` (or drag and drop files/folders onto the window, or pass paths via CLI).
+4. Because `portable.flag` is included, all settings, SQLite history/playlists, thumbnails, and WebView2 cache stay strictly inside `./data/`. Delete `portable.flag` to use standard `%LOCALAPPDATA%\Cineveil` storage.
+
+### Build From Source
+Full reproducible steps—including pinned `libmpv-2.dll` acquisition and SHA-256 verification—are documented in [docs/BUILD_AND_REPRODUCE.md](docs/BUILD_AND_REPRODUCE.md).
+
+```powershell
+cargo fmt --all -- --check
+cargo clippy --workspace --all-targets -- -D warnings
+cargo test --workspace
+cargo build --release --bin cineveil-app
+.\scripts\package_portable.ps1 -Version 0.2.0
+```
+
+---
+
+## Keyboard & Mouse Shortcuts
+
+| Input | Action |
 | :--- | :--- |
-| Stripped Release Executable (`cineveil.exe`) | **5.16 MiB** (`5,412,352` bytes) |
-| Native Window + Engine Init (5-round median) | **271.41 ms** (p95 `277.70 ms`) |
-| 4K HEVC 10-bit First Video Frame (5-round median) | **487.81 ms** (p95 `491.53 ms`) |
-| 4K HEVC 10-bit Playback (HUD hidden) | **0 dropped frames**, **0.0 ms** WebView2 CPU delta |
-| 50× Rapid Seek Storm (4K HEVC 10-bit) | **0.002 ms** median dispatch (p95 `0.024 ms`) |
-| Windows `>260`-char Extended Path (`\\?\`, 474 chars) | **PASS** |
-| SQLite Corruption Recovery | Row-by-row durable playlist salvage + `.corrupt` backup |
+| `Space` (tap) / `K` / Click video | Play / Pause |
+| `Space` (hold `≥500 ms`) | Temporary `2×` speed (`4×` if already `≥2×`), restores on release |
+| `←` / `→` (`J` / `L`) | Seek `-10s` / `+10s` (`Shift` = `0.2×` fine, `Ctrl` = `2×` large) |
+| `↑` / `↓` / Mouse Wheel | Volume `±5%` (`M` to mute) |
+| `Shift+<` / `Shift+>` | Step playback speed `±0.25×` |
+| `,` / `.` *(while paused)* | Frame step backward / forward |
+| `C` (`Shift+C`) / `A` | Cycle subtitle track (reverse) / Cycle audio track |
+| `[` / `]` or `Ctrl+PgUp/PgDn` | Previous / Next chapter |
+| `Shift+P` / `Shift+N` | Previous / Next item in Play Queue |
+| `0`–`9` / `Home` / `End` | Jump to `0%`–`90%` / start / end |
+| `Alt+1` / `2` / `3` / `4` | Resize window to `50%` / `100%` / `150%` / `Fit` (aspect-preserving) |
+| `Ctrl+−` / `Ctrl+=` | Resize window `−10%` / `+10%` |
+| `F` / `F11` / Double-click video | Toggle Borderless Fullscreen |
+| `P` / `S` | Toggle Always-on-Top Mini-Window (PiP) / Save frame screenshot |
+| `Esc` / `B` | Close overlay, exit Fullscreen, or hide HUD / Return to Home |
+| `Ctrl+O` / `Ctrl+U` / `Ctrl+V` | Open file(s) / Open stream URL / Paste path or URL from clipboard |
+| `Q` / `I` / `Ctrl+,` / `?` | Play Queue / Media Information / Settings / Keyboard Shortcuts |
+
+Full reference in [docs/USER_GUIDE.md](docs/USER_GUIDE.md).
 
 ---
 
@@ -56,58 +147,21 @@ Measured on AMD Ryzen 7 9700X + Radeon RX 7900 XT using [scripts/bench_cineveil.
 
 ```text
 crates/
-├── cineveil-core/      # Engine-agnostic pure Rust core (zero unsafe):
-│                       # playback controller, queue, resume tracker, chapters,
-│                       # subtitles, M3U, SQLite WAL persistence, LRU thumbnail cache
-├── cineveil-engine/    # Dynamic libmpv-2.dll FFI wrapper + PlaybackBackend impl
-├── cineveil-platform/  # Win32 DWM chrome, DirectComposition overlay sync,
-│                       # keep-awake, media keys, native file/folder dialogs, HKCU Open With
+├── cineveil-core/      # Engine-agnostic pure Rust core (0 unsafe):
+│                       # playback controller, PlayQueue, resume tracker, chapters,
+│                       # subtitles, M3U/M3U8, SQLite WAL + salvage, LRU thumbnail cache
+├── cineveil-engine/    # CWD-safe dynamic libmpv-2.dll FFI wrapper + PlaybackBackend
+├── cineveil-platform/  # Win32 DWM chrome, DirectComposition overlay sync, keep-awake,
+│                       # media keys, native file/folder dialogs, Explorer reveal, HKCU Open With
 └── cineveil-app/       # Desktop shell + embedded zero-dependency offline UI (cineveil://)
 ```
 
-See [docs/FEATURE_MATRIX.md](docs/FEATURE_MATRIX.md) for full capability parity & explicitly deferred items, and [docs/DECISIONS.md](docs/DECISIONS.md) for key engineering decisions.
-
----
-
-## Quick Start
-
-### Portable Release (Windows 10 / 11 x64)
-1. Extract `Cineveil-0.1.0-windows-x64-portable.zip` to any folder.
-2. Run `cineveil.exe` (or drop any video/audio/folder onto the window, or run `cineveil.exe "path\to\movie.mkv"`).
-3. Because `portable.flag` is present, all settings, SQLite history/playlists, thumbnails, and WebView2 state stay strictly inside `./data/`. Delete `portable.flag` to store data in `%LOCALAPPDATA%\Cineveil`.
-
-### Build From Source
-See [docs/BUILD_AND_REPRODUCE.md](docs/BUILD_AND_REPRODUCE.md) for full instructions, including pinned `libmpv-2.dll` acquisition and SHA-256 verification.
-
-```powershell
-cargo test --workspace
-cargo build --release --bin cineveil-app
-.\scripts\package_portable.ps1
-```
-
----
-
-## Essential Keyboard Shortcuts
-
-| Keys | Action |
-| :--- | :--- |
-| `Space` (tap) / `K` | Play / Pause |
-| `Space` (hold `≥500ms`) | Temporary `2×` speed (or `4×` if already `≥2×`), restores on release |
-| `Left` / `Right` (`J` / `L`) | Seek `-10s` / `+10s` (`Ctrl` = `2×`, `Shift` = `0.2×`) |
-| `Up` / `Down` / Mouse Wheel | Volume `±5%` (`M` to mute) |
-| `Shift+<` / `Shift+>` | Decrease / Increase playback speed |
-| `,` / `.` (while paused) | Frame step backward / forward |
-| `0`–`9` / `Home` / `End` | Jump to `0%`–`90%` / start / end |
-| `F` / `F11` / Double-click | Toggle Borderless Fullscreen (`Esc` exits) |
-| `P` | Toggle Always-on-Top Picture-in-Picture |
-| `S` | Save frame screenshot to `Pictures\Cineveil` |
-| `Ctrl+O` / `Ctrl+U` | Open local media file(s) / Open network stream URL |
-
-Full reference in [docs/USER_GUIDE.md](docs/USER_GUIDE.md).
+See [docs/DECISIONS.md](docs/DECISIONS.md) for architecture records and [docs/refinement/UPSTREAM_PARITY.md](docs/refinement/UPSTREAM_PARITY.md) for the upstream parity ledger.
 
 ---
 
 ## License & Notices
 
 Cineveil is licensed under the **GNU General Public License v3.0 or later** ([LICENSE](LICENSE)).
-See [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) for third-party Rust crate licenses and `libmpv-2.dll` provenance/compliance details.
+
+See [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) and [docs/upstream/LICENSE_PROVENANCE.md](docs/upstream/LICENSE_PROVENANCE.md) for the complete 306-package dependency audit and `libmpv-2.dll` (`mpv-winbuild-cmake` `git-97f1d50712`) GPL-3.0 corresponding source provenance.
