@@ -36,9 +36,11 @@ dist/
 
 # Keep intentional checked-in docs/assets/icons explicitly
 !docs/**/*.png
+!docs/**/*.webp
 !assets/**/*.svg
 !assets/**/*.ico
 !assets/**/*.png
+!assets/**/*.webp
 
 # OS / Editor
 .DS_Store

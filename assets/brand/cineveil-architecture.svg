@@ -1,0 +1,137 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1200" height="404" viewBox="0 0 1200 404" role="img" aria-labelledby="archTitle archDesc">
+  <title id="archTitle">Cineveil Native Windows Architecture</title>
+  <desc id="archDesc">Architecture diagram showing Cineveil's pure Rust zero-unsafe core feeding a native Win32 libmpv GPU-next video surface and a separable DirectComposition WebView2 HUD that hides completely during playback for 0.0 ms UI CPU overhead.</desc>
+  <defs>
+    <linearGradient id="stageBg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#090e13"/>
+      <stop offset="55%" stop-color="#0f1720"/>
+      <stop offset="100%" stop-color="#14202b"/>
+    </linearGradient>
+    <radialGradient id="amberHalo" cx="55%" cy="22%" r="48%">
+      <stop offset="0%" stop-color="#f3c43c" stop-opacity="0.085"/>
+      <stop offset="100%" stop-color="#f3c43c" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="cardSurface" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#1a2631" stop-opacity="0.96"/>
+      <stop offset="100%" stop-color="#121b23" stop-opacity="0.98"/>
+    </linearGradient>
+    <linearGradient id="gpuCard" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#22313e" stop-opacity="0.98"/>
+      <stop offset="100%" stop-color="#15202a" stop-opacity="0.98"/>
+    </linearGradient>
+    <linearGradient id="amberPill" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0%" stop-color="#f3c43c" stop-opacity="0.20"/>
+      <stop offset="100%" stop-color="#f3c43c" stop-opacity="0.10"/>
+    </linearGradient>
+    <filter id="cardShadow" x="-10%" y="-10%" width="120%" height="130%">
+      <feDropShadow dx="0" dy="10" stdDeviation="12" flood-color="#04070a" flood-opacity="0.48"/>
+    </filter>
+    <marker id="arrowSlate" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+      <path d="M 1 1.5 L 8.5 5 L 1 8.5 z" fill="#7c93a6"/>
+    </marker>
+    <marker id="arrowAmber" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+      <path d="M 1 1.5 L 8.5 5 L 1 8.5 z" fill="#f3c43c"/>
+    </marker>
+  </defs>
+
+  <!-- Outer Cinema Slate Frame (Theme-Safe on GitHub Light & Dark) -->
+  <rect x="0.75" y="0.75" width="1198.5" height="402.5" rx="18" fill="url(#stageBg)" stroke="#ffffff" stroke-opacity="0.13" stroke-width="1.5"/>
+  <rect x="1" y="1" width="1198" height="402" rx="18" fill="url(#amberHalo)"/>
+
+  <!-- Header -->
+  <g font-family="Segoe UI, -apple-system, BlinkMacSystemFont, Helvetica Neue, Arial, sans-serif">
+    <text x="36" y="42" fill="#f3c43c" font-size="11.5" font-weight="700" letter-spacing="2.1">DUAL-SURFACE NATIVE ARCHITECTURE</text>
+    <text x="36" y="66" fill="#edf2f6" font-size="20" font-weight="650" letter-spacing="-0.3">Video stays unobstructed on the GPU while the HUD disappears cleanly</text>
+    <text x="1164" y="42" text-anchor="end" fill="#7c91a2" font-size="11.5" font-weight="600" letter-spacing="1.2">ZERO TELEMETRY · CWD-SAFE FFI · 0 UNSAFE IN CORE</text>
+  </g>
+  <line x1="36" y1="84" x2="1164" y2="84" stroke="#ffffff" stroke-opacity="0.075" stroke-width="1"/>
+
+  <!-- COLUMN 1: cineveil-core -->
+  <g filter="url(#cardShadow)" font-family="Segoe UI, -apple-system, BlinkMacSystemFont, Helvetica Neue, Arial, sans-serif">
+    <rect x="36" y="106" width="316" height="262" rx="14" fill="url(#cardSurface)" stroke="#ffffff" stroke-opacity="0.11" stroke-width="1.2"/>
+    <rect x="54" y="124" width="116" height="22" rx="11" fill="#ffffff" fill-opacity="0.07"/>
+    <text x="112" y="139" text-anchor="middle" fill="#a8bccb" font-size="10.5" font-weight="700" letter-spacing="1.1">CINEVEIL-CORE</text>
+    <text x="334" y="139" text-anchor="end" fill="#58c996" font-size="10.5" font-weight="700" letter-spacing="0.6">0 UNSAFE</text>
+
+    <text x="54" y="174" fill="#edf2f6" font-size="15.5" font-weight="650">Pure Rust Domain Engine</text>
+    <text x="54" y="194" fill="#899dad" font-size="12">Engine-agnostic state &amp; persistence</text>
+
+    <rect x="54" y="212" width="280" height="32" rx="8" fill="#0d141b" stroke="#ffffff" stroke-opacity="0.07"/>
+    <text x="68" y="232" fill="#d8e4ed" font-size="12" font-weight="500">Generation-Fenced Playback &amp; Seek</text>
+
+    <rect x="54" y="252" width="280" height="32" rx="8" fill="#0d141b" stroke="#ffffff" stroke-opacity="0.07"/>
+    <text x="68" y="272" fill="#d8e4ed" font-size="12" font-weight="500">Play Queue, Chapters &amp; Subtitle Match</text>
+
+    <rect x="54" y="292" width="280" height="32" rx="8" fill="#0d141b" stroke="#ffffff" stroke-opacity="0.07"/>
+    <text x="68" y="312" fill="#d8e4ed" font-size="12" font-weight="500">SQLite WAL + Row-by-Row Salvage</text>
+
+    <text x="54" y="348" fill="#7c91a2" font-size="11">Bounded 64 MiB / 256-file LRU Thumbnails</text>
+  </g>
+
+  <!-- Connectors Col 1 -> Col 2 with clean micro-labels -->
+  <g font-family="Segoe UI, -apple-system, BlinkMacSystemFont, Helvetica Neue, Arial, sans-serif">
+    <text x="386" y="166" text-anchor="middle" fill="#c8a84a" font-size="9.5" font-weight="700" letter-spacing="0.6">FFI</text>
+    <path d="M 354 176 L 414 176" fill="none" stroke="#f3c43c" stroke-width="1.6" marker-end="url(#arrowAmber)"/>
+    <text x="386" y="292" text-anchor="middle" fill="#7c93a6" font-size="9.5" font-weight="700" letter-spacing="0.6">IPC</text>
+    <path d="M 354 302 L 414 302" fill="none" stroke="#7c93a6" stroke-width="1.4" stroke-dasharray="4 3" marker-end="url(#arrowSlate)"/>
+  </g>
+
+  <!-- COLUMN 2 TOP: Native Video Plane (libmpv) -->
+  <g filter="url(#cardShadow)" font-family="Segoe UI, -apple-system, BlinkMacSystemFont, Helvetica Neue, Arial, sans-serif">
+    <rect x="422" y="106" width="400" height="122" rx="14" fill="url(#gpuCard)" stroke="#f3c43c" stroke-opacity="0.44" stroke-width="1.3"/>
+    <rect x="440" y="122" width="132" height="22" rx="11" fill="url(#amberPill)" stroke="#f3c43c" stroke-opacity="0.45"/>
+    <text x="506" y="137" text-anchor="middle" fill="#f3c43c" font-size="10.5" font-weight="700" letter-spacing="1">MAINHWND · GPU</text>
+    <text x="804" y="137" text-anchor="end" fill="#f3c43c" font-size="11" font-weight="650">ALWAYS UNOBSTRUCTED</text>
+
+    <text x="440" y="168" fill="#edf2f6" font-size="15.5" font-weight="650">Native libmpv-2.dll Video Surface</text>
+    <text x="440" y="189" fill="#9eb2c2" font-size="12">vo=gpu-next · d3d11va zero-copy decode · libplacebo BT.2390</text>
+    <text x="440" y="211" fill="#7f95a6" font-size="11.5">4K 10-bit HEVC · AV1 · HDR10 PQ · 489 ms first frame · 0 dropped</text>
+  </g>
+
+  <!-- COLUMN 2 BOTTOM: Separable WebView2 HUD -->
+  <g filter="url(#cardShadow)" font-family="Segoe UI, -apple-system, BlinkMacSystemFont, Helvetica Neue, Arial, sans-serif">
+    <rect x="422" y="246" width="400" height="122" rx="14" fill="url(#cardSurface)" stroke="#ffffff" stroke-opacity="0.12" stroke-width="1.2"/>
+    <rect x="440" y="262" width="148" height="22" rx="11" fill="#ffffff" fill-opacity="0.07"/>
+    <text x="514" y="277" text-anchor="middle" fill="#a8bccb" font-size="10.5" font-weight="700" letter-spacing="1">OWNED OVERLAY</text>
+    <text x="804" y="277" text-anchor="end" fill="#58c996" font-size="11" font-weight="700">0.0 MS CPU HIDDEN</text>
+
+    <text x="440" y="308" fill="#edf2f6" font-size="15.5" font-weight="650">DirectComposition Obsidian HUD</text>
+    <text x="440" y="329" fill="#9eb2c2" font-size="12">Offline cineveil:// embedded assets · Custom ARIA components</text>
+    <text x="440" y="350" fill="#7f95a6" font-size="11.5">230 ms fade → SW_HIDE on playback (0 IPC, instant wake on input)</text>
+  </g>
+
+  <!-- Connectors Col 3 -> Col 2 (Win32 Shell hosts & dispatches native events) -->
+  <g font-family="Segoe UI, -apple-system, BlinkMacSystemFont, Helvetica Neue, Arial, sans-serif">
+    <text x="857" y="166" text-anchor="middle" fill="#7c93a6" font-size="9.5" font-weight="700" letter-spacing="0.6">HOST</text>
+    <path d="M 888 176 L 830 176" fill="none" stroke="#7c93a6" stroke-width="1.4" marker-end="url(#arrowSlate)"/>
+    <text x="857" y="292" text-anchor="middle" fill="#7c93a6" font-size="9.5" font-weight="700" letter-spacing="0.6">SYNC</text>
+    <path d="M 888 302 L 830 302" fill="none" stroke="#7c93a6" stroke-width="1.4" marker-end="url(#arrowSlate)"/>
+  </g>
+
+  <!-- COLUMN 3: cineveil-platform -->
+  <g filter="url(#cardShadow)" font-family="Segoe UI, -apple-system, BlinkMacSystemFont, Helvetica Neue, Arial, sans-serif">
+    <rect x="890" y="106" width="274" height="262" rx="14" fill="url(#cardSurface)" stroke="#ffffff" stroke-opacity="0.11" stroke-width="1.2"/>
+    <rect x="908" y="124" width="142" height="22" rx="11" fill="#ffffff" fill-opacity="0.07"/>
+    <text x="979" y="139" text-anchor="middle" fill="#a8bccb" font-size="10.5" font-weight="700" letter-spacing="1.1">CINEVEIL-PLATFORM</text>
+
+    <text x="908" y="174" fill="#edf2f6" font-size="15.5" font-weight="650">Native Win32 Shell</text>
+    <text x="908" y="194" fill="#899dad" font-size="12">Windows 10 / 11 ergonomics</text>
+
+    <g fill="#d8e4ed" font-size="12" font-weight="500">
+      <circle cx="916" cy="226" r="2.6" fill="#f3c43c"/>
+      <text x="928" y="230">DWM Dark Chrome &amp; Snap</text>
+
+      <circle cx="916" cy="255" r="2.6" fill="#f3c43c"/>
+      <text x="928" y="259">Hardware Media Keys &amp; PiP</text>
+
+      <circle cx="916" cy="284" r="2.6" fill="#f3c43c"/>
+      <text x="928" y="288">Sleep Flush &amp; Keep-Awake</text>
+
+      <circle cx="916" cy="313" r="2.6" fill="#f3c43c"/>
+      <text x="928" y="317">Native Dialogs &amp; Explorer Reveal</text>
+
+      <circle cx="916" cy="342" r="2.6" fill="#f3c43c"/>
+      <text x="928" y="346">Reversible HKCU Open With</text>
+    </g>
+  </g>
+</svg>
