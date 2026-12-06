@@ -865,6 +865,13 @@ impl EngineEvent {
                 chapters,
             }),
             Self::MediaLoaded { generation } => Some(BackendEvent::MediaLoaded { generation }),
+            Self::SeekCompleted {
+                generation,
+                position_ms,
+            } => Some(BackendEvent::SeekCompleted {
+                generation,
+                position_ms,
+            }),
             Self::MediaEnded { generation } => Some(BackendEvent::MediaEnded { generation }),
             Self::MediaFailed {
                 generation,
@@ -874,9 +881,7 @@ impl EngineEvent {
                 generation,
                 message,
             }),
-            Self::VideoReconfig { .. } | Self::SeekCompleted { .. } | Self::EngineLog { .. } => {
-                None
-            }
+            Self::VideoReconfig { .. } | Self::EngineLog { .. } => None,
         }
     }
 }

@@ -1298,7 +1298,7 @@ input:focus:not(:focus-visible) {
   justify-content: space-between;
   padding: 14px 18px 28px;
   background: var(--cv-scrim-top);
-  transition: opacity var(--cv-dur-hud) var(--cv-ease-out), transform var(--cv-dur-hud) var(--cv-ease-out);
+  transition: opacity var(--cv-dur-hud-in) var(--cv-ease-out), transform var(--cv-dur-hud-in) var(--cv-ease-out), padding-right var(--cv-dur-panel) var(--cv-ease-out);
   pointer-events: none;
 }
 
@@ -1383,7 +1383,7 @@ input:focus:not(:focus-visible) {
   align-items: center;
   justify-content: center;
   gap: 24px;
-  transition: opacity var(--cv-dur-hud) var(--cv-ease-out), transform var(--cv-dur-hud) var(--cv-ease-out);
+  transition: opacity var(--cv-dur-hud-in) var(--cv-ease-out), transform var(--cv-dur-hud-in) var(--cv-ease-out);
 }
 
 .orb {
@@ -1407,7 +1407,15 @@ input:focus:not(:focus-visible) {
 
 .orb:active {
   background: var(--cv-orb-bg-active);
-  transform: scale(0.94);
+  transform: scale(0.93);
+}
+
+#btnRewind10:active {
+  transform: translateX(-2px) scale(0.93);
+}
+
+#btnForward10:active {
+  transform: translateX(2px) scale(0.93);
 }
 
 .orb-sm {
@@ -1502,6 +1510,11 @@ input:focus:not(:focus-visible) {
   animation: cv-spin 780ms linear infinite;
 }
 
+.buffering-pill.hidden .buffering-spinner,
+.player-stage.controls-hidden .buffering-spinner {
+  animation: none;
+}
+
 @keyframes cv-spin {
   to { transform: rotate(360deg); }
 }
@@ -1572,7 +1585,7 @@ input:focus:not(:focus-visible) {
 .player-bottom {
   display: flex;
   flex-direction: column;
-  transition: opacity var(--cv-dur-hud) var(--cv-ease-out), transform var(--cv-dur-hud) var(--cv-ease-out), padding-right var(--cv-dur-panel) var(--cv-ease-out);
+  transition: opacity var(--cv-dur-hud-in) var(--cv-ease-out), transform var(--cv-dur-hud-in) var(--cv-ease-out), padding-right var(--cv-dur-panel) var(--cv-ease-out);
 }
 
 .player-stage.queue-open .player-bottom {
@@ -1698,6 +1711,11 @@ input:focus:not(:focus-visible) {
 .scrubber-wrap.dragging .scrubber-thumb,
 .scrubber-wrap:focus-visible .scrubber-thumb {
   transform: translate(-50%, -50%) scale(1.22);
+}
+
+.scrubber-wrap.seeking .scrubber-thumb {
+  background: var(--cv-amber);
+  box-shadow: 0 0 0 3px var(--cv-amber-soft), 0 1px 8px rgba(0, 0, 0, 0.72);
 }
 
 .chapter-ticks {
@@ -1865,12 +1883,13 @@ input:focus:not(:focus-visible) {
   font-variant-numeric: tabular-nums;
 }
 
-/* HUD Auto-Hidden State */
+/* HUD Auto-Hidden State (Calm 220ms fade-out synchronized with delayed Win32 SW_HIDE) */
 .player-stage.controls-hidden .player-top-strip,
 .player-stage.controls-hidden .center-cluster,
 .player-stage.controls-hidden .player-bottom {
   opacity: 0;
   pointer-events: none;
+  transition-duration: var(--cv-dur-hud);
 }
 
 .player-stage.controls-hidden .player-top-strip {
@@ -2689,6 +2708,13 @@ input:focus:not(:focus-visible) {
   box-shadow: var(--cv-shadow-md), var(--cv-specular-top);
   font-size: 13px;
   animation: cv-toast-in var(--cv-dur-menu) var(--cv-ease-out);
+  transition: opacity var(--cv-dur-micro) var(--cv-ease-out), transform var(--cv-dur-micro) var(--cv-ease-out);
+}
+
+.toast.leaving {
+  opacity: 0;
+  transform: translateY(-6px) scale(0.96);
+  pointer-events: none;
 }
 
 @keyframes cv-toast-in {
@@ -2879,4 +2905,70 @@ input:focus:not(:focus-visible) {
 
 .player-stage[data-pip="true"] .top-pill-label {
   display: none;
+}
+
+.player-stage[data-pip="true"] .osd-pill {
+  position: fixed;
+  top: 10px;
+  padding: 5px 12px;
+  font-size: 12px;
+  z-index: var(--cv-z-popover);
+}
+
+.player-stage[data-pip="true"] .buffering-pill {
+  position: fixed;
+  top: 44px;
+  padding: 4px 10px;
+  font-size: 11.5px;
+  z-index: var(--cv-z-popover);
+}
+
+@media (max-height: 380px) {
+  .osd-pill {
+    position: fixed;
+    top: 10px;
+    padding: 5px 12px;
+    font-size: 12px;
+    z-index: var(--cv-z-popover);
+  }
+  .buffering-pill {
+    position: fixed;
+    top: 44px;
+    padding: 4px 10px;
+    font-size: 11.5px;
+    z-index: var(--cv-z-popover);
+  }
+}
+
+@media (max-width: 460px) {
+  .bottom-toolbar {
+    padding: 0 8px;
+    gap: 4px;
+    height: 44px;
+  }
+  .chip {
+    width: 32px;
+    height: 32px;
+  }
+  .chip-text {
+    min-width: 32px;
+    padding: 0 7px;
+    font-size: 11px;
+  }
+  .orb-lg {
+    width: 52px;
+    height: 52px;
+  }
+  .orb-sm {
+    width: 38px;
+    height: 38px;
+  }
+  .scrubber-dock {
+    padding: 14px 8px 4px;
+    gap: 6px;
+  }
+  .time-label {
+    min-width: 38px;
+    font-size: 10.5px;
+  }
 }

@@ -170,6 +170,19 @@
     }
   }
 
+  function dismissToast(node) {
+    if (!node || !node.isConnected || node.classList.contains("leaving")) return;
+    const reduced = Boolean(state.settings && state.settings.reduced_motion);
+    if (reduced) {
+      node.remove();
+      return;
+    }
+    node.classList.add("leaving");
+    setTimeout(() => {
+      if (node.isConnected) node.remove();
+    }, 130);
+  }
+
   function pushToast(message, opts) {
     const stack = el("toastStack");
     const node = document.createElement("div");
@@ -194,7 +207,7 @@
       btn.textContent = opts.actionLabel;
       btn.addEventListener("click", () => {
         opts.onAction();
-        node.remove();
+        dismissToast(node);
       });
       node.appendChild(btn);
     }
@@ -204,14 +217,12 @@
     dismiss.className = "toast-dismiss";
     dismiss.setAttribute("aria-label", "Dismiss notification");
     dismiss.appendChild(UI.svgIcon("close"));
-    dismiss.addEventListener("click", () => node.remove());
+    dismiss.addEventListener("click", () => dismissToast(node));
     node.appendChild(dismiss);
 
     stack.appendChild(node);
     const ttl = (opts && opts.ttlMs) || 5200;
-    setTimeout(() => {
-      if (node.isConnected) node.remove();
-    }, ttl);
+    setTimeout(() => dismissToast(node), ttl);
   }
 
   function syncOverlayBlocker() {
@@ -395,6 +406,7 @@
       : fmtTime(dur);
 
     el("scrubberWrap").classList.toggle("non-seekable", dur <= 0 || isLive);
+    el("scrubberWrap").classList.toggle("seeking", Boolean(s.seeking) && !state.draggingScrub);
     el("scrubberFill").style.width = `${pct.toFixed(3)}%`;
     el("scrubberThumb").style.left = `${pct.toFixed(3)}%`;
     el("scrubberWrap").setAttribute("aria-valuenow", String(Math.round(pct)));
@@ -2314,17 +2326,19 @@
     wrap.addEventListener("pointerdown", (e) => {
       const s = state.snapshot;
       const dur = s ? Math.max(0, s.duration_ms || 0) : 0;
-      if (dur <= 0) return;
+      if (dur <= 0 || !s.seekable) return;
       e.preventDefault();
       wrap.setPointerCapture(e.pointerId);
       state.preDragPosMs = Math.max(0, s.position_ms || 0);
       state.draggingScrub = true;
-      state.lastLiveSeekAt = 0;
       wrap.classList.add("dragging");
       state.scrubRatio = ratioFromEvent(e);
       updateHoverPreview(state.scrubRatio);
       syncOverlayBlocker();
       renderPlaybackTick();
+      // Immediate first seek so clicking any spot on the timeline responds instantaneously
+      state.lastLiveSeekAt = performance.now();
+      post({ type: "seek_absolute_ms", position_ms: Math.round(state.scrubRatio * dur) });
     });
 
     wrap.addEventListener("pointerup", (e) => {
@@ -2345,20 +2359,34 @@
 
     wrap.addEventListener("keydown", (e) => {
       const s = state.snapshot;
-      if (!s || !s.duration_ms) return;
+      if (!s || !s.duration_ms || !s.seekable) return;
       if (e.key === "Escape" && state.draggingScrub) {
         e.preventDefault();
+        e.stopPropagation();
         cancelDrag();
         return;
       }
-      if (e.key === "PageUp") {
+      if (e.key === "ArrowLeft" || e.key === "ArrowRight") {
         e.preventDefault();
+        e.stopPropagation();
+        const step = e.shiftKey ? 2_000 : 5_000;
+        post({ type: "seek_relative_ms", delta_ms: e.key === "ArrowRight" ? step : -step });
+      } else if (e.key === "PageUp") {
+        e.preventDefault();
+        e.stopPropagation();
         post({ type: "seek_relative_ms", delta_ms: 30_000 });
-        showOsd("+30s");
       } else if (e.key === "PageDown") {
         e.preventDefault();
+        e.stopPropagation();
         post({ type: "seek_relative_ms", delta_ms: -30_000 });
-        showOsd("-30s");
+      } else if (e.key === "Home") {
+        e.preventDefault();
+        e.stopPropagation();
+        post({ type: "seek_absolute_ms", position_ms: 0 });
+      } else if (e.key === "End") {
+        e.preventDefault();
+        e.stopPropagation();
+        post({ type: "seek_absolute_ms", position_ms: s.duration_ms });
       }
     });
 
@@ -2451,14 +2479,12 @@
         const factor = e.ctrlKey ? 2 : e.shiftKey ? 0.2 : 1;
         const deltaMs = -Math.round(step * factor * 1000);
         post({ type: "seek_relative_ms", delta_ms: deltaMs });
-        showOsd(`${deltaMs / 1000}s`);
       } else if (key === "ArrowRight" || lower === "l") {
         e.preventDefault();
         const step = (state.settings && state.settings.forward_step_secs) || 10;
         const factor = e.ctrlKey ? 2 : e.shiftKey ? 0.2 : 1;
         const deltaMs = Math.round(step * factor * 1000);
         post({ type: "seek_relative_ms", delta_ms: deltaMs });
-        showOsd(`+${deltaMs / 1000}s`);
       } else if (key === "ArrowUp" || key === "+" || key === "=") {
         e.preventDefault();
         post({ type: "adjust_volume", delta: 5 });
@@ -2515,24 +2541,32 @@
       }
     });
 
+    function releaseSpaceHold(shouldToggleIfShort) {
+      if (state.spaceHeldDownAt === null) return;
+      if (state.spaceHoldTimer) {
+        clearTimeout(state.spaceHoldTimer);
+        state.spaceHoldTimer = null;
+      }
+      state.spaceHeldDownAt = null;
+      if (state.spaceBoostActive) {
+        state.spaceBoostActive = false;
+        post({ type: "set_speed", speed: state.speedBeforeHold });
+        hideOsd();
+        showOsd(`Speed ${state.speedBeforeHold}×`);
+      } else if (shouldToggleIfShort) {
+        post({ type: "toggle_play_pause" });
+      }
+    }
+
     window.addEventListener("keyup", (e) => {
       if (e.code === "Space" && state.spaceHeldDownAt !== null) {
         e.preventDefault();
-        if (state.spaceHoldTimer) {
-          clearTimeout(state.spaceHoldTimer);
-          state.spaceHoldTimer = null;
-        }
-        state.spaceHeldDownAt = null;
-        if (state.spaceBoostActive) {
-          state.spaceBoostActive = false;
-          post({ type: "set_speed", speed: state.speedBeforeHold });
-          hideOsd();
-          showOsd(`Speed ${state.speedBeforeHold}×`);
-        } else {
-          post({ type: "toggle_play_pause" });
-        }
+        releaseSpaceHold(true);
       }
     });
+
+    // Never strand temporary 2x hold speed if user Alt+Tabs away while holding Space
+    window.addEventListener("blur", () => releaseSpaceHold(false));
   }
 
   // ---- Wire Controls ----
@@ -2625,13 +2659,11 @@
       e.stopPropagation();
       const step = (state.settings && state.settings.rewind_step_secs) || 10;
       post({ type: "seek_relative_ms", delta_ms: -step * 1000 });
-      showOsd(`-${step}s`);
     });
     el("btnForward10").addEventListener("click", (e) => {
       e.stopPropagation();
       const step = (state.settings && state.settings.forward_step_secs) || 10;
       post({ type: "seek_relative_ms", delta_ms: step * 1000 });
-      showOsd(`+${step}s`);
     });
 
     // Click video area -> toggle play/pause; double-click -> fullscreen; right-click -> cinema context menu!
@@ -2725,8 +2757,14 @@
       { passive: false }
     );
 
+    let lastPointerIpcAt = 0;
     el("playerStage").addEventListener("pointermove", () => {
-      post({ type: "pointer_moved" });
+      const now = performance.now();
+      const hudHidden = Boolean(state.snapshot && state.snapshot.controls_hidden);
+      if (hudHidden || now - lastPointerIpcAt >= 180) {
+        lastPointerIpcAt = now;
+        post({ type: "pointer_moved" });
+      }
     });
 
     // Bottom toolbar

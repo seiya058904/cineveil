@@ -183,9 +183,10 @@
   --cv-ease-spring: cubic-bezier(0.26, 1.12, 0.48, 1);
   --cv-ease-in: cubic-bezier(0.4, 0, 1, 1);
   --cv-dur-micro: 110ms;
-  --cv-dur-menu: 180ms;
+  --cv-dur-menu: 170ms;
+  --cv-dur-hud-in: 150ms;
   --cv-dur-hud: 220ms;
-  --cv-dur-panel: 250ms;
+  --cv-dur-panel: 240ms;
 }
 
 /* Low-Cost Glass Tier: Reduced Translucency */

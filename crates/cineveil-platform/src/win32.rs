@@ -24,8 +24,8 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     GetClientRect, GetWindowRect, HWND_BOTTOM, HWND_TOP, MSG, PBT_APMSUSPEND, PW_RENDERFULLCONTENT,
     RegisterClassW, SW_HIDE, SW_SHOWNA, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SetWindowLongPtrW,
     SetWindowPos, ShowWindow, WM_APPCOMMAND, WM_DISPLAYCHANGE, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN,
-    WM_MOUSEMOVE, WM_POWERBROADCAST, WNDCLASSW, WS_CHILD, WS_CLIPSIBLINGS, WS_EX_NOPARENTNOTIFY,
-    WS_VISIBLE,
+    WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_POWERBROADCAST, WM_RBUTTONUP, WNDCLASSW, WS_CHILD,
+    WS_CLIPSIBLINGS, WS_EX_NOPARENTNOTIFY, WS_VISIBLE,
 };
 
 // Standard WinUser.h `WM_APPCOMMAND` command IDs (`GET_APPCOMMAND_LPARAM`).
@@ -45,6 +45,8 @@ pub enum NativeSystemEvent {
     WakeOverlay,
     VideoClick,
     VideoDoubleClick,
+    VideoRightClick,
+    WheelVolume(i32),
     MediaPlayPause,
     MediaPlay,
     MediaPause,
@@ -97,6 +99,17 @@ pub unsafe fn classify_win32_msg(
         WM_MOUSEMOVE if target_is_main => Some(NativeSystemEvent::WakeOverlay),
         WM_LBUTTONDOWN if target_is_main => Some(NativeSystemEvent::VideoClick),
         WM_LBUTTONDBLCLK if target_is_main => Some(NativeSystemEvent::VideoDoubleClick),
+        WM_RBUTTONUP if target_is_main => Some(NativeSystemEvent::VideoRightClick),
+        WM_MOUSEWHEEL if target_is_main => {
+            let wheel_delta = ((msg.wParam >> 16) & 0xFFFF) as u16 as i16;
+            if wheel_delta > 0 {
+                Some(NativeSystemEvent::WheelVolume(5))
+            } else if wheel_delta < 0 {
+                Some(NativeSystemEvent::WheelVolume(-5))
+            } else {
+                None
+            }
+        }
         _ => None,
     }
 }
@@ -573,6 +586,14 @@ mod tests {
 
         let click = make_msg(main_hwnd, WM_LBUTTONDOWN, 0, 0);
         let dbl = make_msg(main_hwnd, WM_LBUTTONDBLCLK, 0, 0);
+        let rclick = make_msg(main_hwnd, WM_RBUTTONUP, 0, 0);
+        let wheel_up = make_msg(main_hwnd, WM_MOUSEWHEEL, (120u16 as usize) << 16, 0);
+        let wheel_down = make_msg(
+            main_hwnd,
+            WM_MOUSEWHEEL,
+            ((-120i16) as u16 as usize) << 16,
+            0,
+        );
         assert_eq!(
             unsafe { classify_win32_msg((&raw const click).cast(), main_hwnd) },
             Some(NativeSystemEvent::VideoClick)
@@ -580,6 +601,18 @@ mod tests {
         assert_eq!(
             unsafe { classify_win32_msg((&raw const dbl).cast(), main_hwnd) },
             Some(NativeSystemEvent::VideoDoubleClick)
+        );
+        assert_eq!(
+            unsafe { classify_win32_msg((&raw const rclick).cast(), main_hwnd) },
+            Some(NativeSystemEvent::VideoRightClick)
+        );
+        assert_eq!(
+            unsafe { classify_win32_msg((&raw const wheel_up).cast(), main_hwnd) },
+            Some(NativeSystemEvent::WheelVolume(5))
+        );
+        assert_eq!(
+            unsafe { classify_win32_msg((&raw const wheel_down).cast(), main_hwnd) },
+            Some(NativeSystemEvent::WheelVolume(-5))
         );
     }
 

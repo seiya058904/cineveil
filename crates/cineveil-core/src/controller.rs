@@ -94,6 +94,10 @@ pub enum BackendEvent {
     MediaLoaded {
         generation: SessionGeneration,
     },
+    SeekCompleted {
+        generation: SessionGeneration,
+        position_ms: i64,
+    },
     MediaEnded {
         generation: SessionGeneration,
     },
@@ -140,6 +144,8 @@ pub struct PlayerSnapshot {
     pub chapters: Vec<Chapter>,
     pub current_chapter_index: Option<usize>,
     pub controls_hidden: bool,
+    pub seeking: bool,
+    pub seek_seq: u64,
     pub last_error: Option<String>,
 }
 
@@ -167,6 +173,10 @@ pub struct PlayerController<B: PlaybackBackend> {
     chapters: Vec<Chapter>,
     pending_resume_ms: Option<i64>,
     preferred_sub_applied: bool,
+    seek_in_flight: bool,
+    seek_target_ms: Option<i64>,
+    seek_dispatched_at_ms: u64,
+    seek_seq: u64,
     last_error: Option<String>,
     pending_notifications: Vec<AppNotification>,
 }
@@ -211,6 +221,10 @@ impl<B: PlaybackBackend> PlayerController<B> {
             chapters: Vec::new(),
             pending_resume_ms: None,
             preferred_sub_applied: false,
+            seek_in_flight: false,
+            seek_target_ms: None,
+            seek_dispatched_at_ms: 0,
+            seek_seq: 0,
             last_error: None,
             pending_notifications: Vec::new(),
         }
@@ -292,6 +306,8 @@ impl<B: PlaybackBackend> PlayerController<B> {
             chapters: self.chapters.clone(),
             current_chapter_index: chapter_index_at(&self.chapters, self.position_ms),
             controls_hidden: self.controls.controls_hidden,
+            seeking: self.seek_in_flight,
+            seek_seq: self.seek_seq,
             last_error: self.last_error.clone(),
         }
     }
@@ -474,11 +490,17 @@ impl<B: PlaybackBackend> PlayerController<B> {
         self.tracks.clear();
         self.chapters.clear();
         self.pending_resume_ms = None;
+        self.seek_in_flight = false;
+        self.seek_target_ms = None;
         self.controls.set_playing(false, now_ms);
         Ok(())
     }
 
     pub fn seek_absolute_ms(&mut self, target_ms: i64) -> Result<i64, String> {
+        self.seek_absolute_ms_at(target_ms, 0)
+    }
+
+    pub fn seek_absolute_ms_at(&mut self, target_ms: i64, now_ms: u64) -> Result<i64, String> {
         let clamped = if self.duration_ms > 0 {
             target_ms.clamp(0, self.duration_ms)
         } else {
@@ -489,6 +511,10 @@ impl<B: PlaybackBackend> PlayerController<B> {
         }
         self.backend.seek_absolute_ms(clamped)?;
         self.position_ms = clamped;
+        self.seek_in_flight = true;
+        self.seek_target_ms = Some(clamped);
+        self.seek_dispatched_at_ms = now_ms;
+        self.seek_seq = self.seek_seq.wrapping_add(1);
         Ok(clamped)
     }
 
@@ -499,7 +525,7 @@ impl<B: PlaybackBackend> PlayerController<B> {
             delta_ms,
             now_ms,
         );
-        self.seek_absolute_ms(target)?;
+        self.seek_absolute_ms_at(target, now_ms)?;
         Ok((target, cumulative))
     }
 
@@ -675,6 +701,49 @@ impl<B: PlaybackBackend> PlayerController<B> {
                 if generation != self.active_generation {
                     return;
                 }
+                let clamped = if self.duration_ms > 0 {
+                    position_ms.clamp(0, self.duration_ms)
+                } else {
+                    position_ms.max(0)
+                };
+                if self.seek_in_flight {
+                    let near_target = self
+                        .seek_target_ms
+                        .is_some_and(|t| (clamped - t).abs() <= 750);
+                    let timed_out = self.seek_dispatched_at_ms > 0
+                        && now_ms.saturating_sub(self.seek_dispatched_at_ms) >= 1_500;
+                    if near_target || timed_out {
+                        self.seek_in_flight = false;
+                        self.seek_target_ms = None;
+                        self.position_ms = clamped;
+                    } else {
+                        // Drop stale pre-seek decoder timestamp so scrubber thumb never snaps backward.
+                        return;
+                    }
+                } else {
+                    self.position_ms = clamped;
+                }
+                if let Some(current) = self.queue.current_item() {
+                    let policy = self.progress_policy();
+                    self.progress.record_sample(
+                        &policy,
+                        &current.media.location,
+                        self.position_ms,
+                        self.duration_ms,
+                        now_ms,
+                        false,
+                    );
+                }
+            }
+            BackendEvent::SeekCompleted {
+                generation,
+                position_ms,
+            } => {
+                if generation != self.active_generation {
+                    return;
+                }
+                self.seek_in_flight = false;
+                self.seek_target_ms = None;
                 self.position_ms = if self.duration_ms > 0 {
                     position_ms.clamp(0, self.duration_ms)
                 } else {
@@ -871,6 +940,8 @@ impl<B: PlaybackBackend> PlayerController<B> {
         self.last_error = None;
         self.preferred_sub_applied = false;
         self.pending_resume_ms = None;
+        self.seek_in_flight = false;
+        self.seek_target_ms = None;
         self.subtitle_delay_ms = 0;
         self.audio_delay_ms = 0;
         let _ = self.backend.set_subtitle_delay_secs(0.0);
@@ -1298,5 +1369,64 @@ mod tests {
         ctrl.clear_queue(2_000).unwrap();
         assert!(ctrl.queue().is_empty());
         assert_eq!(ctrl.snapshot().state, PlaybackState::Idle);
+    }
+
+    #[test]
+    fn seek_completed_fences_stale_positions_and_generations() {
+        let mut ctrl = PlayerController::new(MockBackend::default(), None, AppSettings::default());
+        ctrl.open_locations(vec!["C:\\Media\\film.mkv".to_owned()], 0, None, 100)
+            .unwrap();
+        let gen1 = ctrl.active_generation;
+        ctrl.on_backend_event(
+            BackendEvent::DurationChanged {
+                generation: gen1,
+                duration_ms: 600_000,
+            },
+            110,
+        );
+        ctrl.on_backend_event(
+            BackendEvent::PositionChanged {
+                generation: gen1,
+                position_ms: 10_000,
+            },
+            120,
+        );
+
+        // User seeks to 240s; an in-flight pre-seek timestamp at 10.5s must not snap thumb back.
+        ctrl.seek_absolute_ms_at(240_000, 200).unwrap();
+        assert!(ctrl.snapshot().seeking);
+        assert_eq!(ctrl.snapshot().position_ms, 240_000);
+
+        ctrl.on_backend_event(
+            BackendEvent::PositionChanged {
+                generation: gen1,
+                position_ms: 10_500,
+            },
+            220,
+        );
+        assert!(ctrl.snapshot().seeking);
+        assert_eq!(ctrl.snapshot().position_ms, 240_000);
+
+        // Stale-generation SeekCompleted is ignored.
+        ctrl.on_backend_event(
+            BackendEvent::SeekCompleted {
+                generation: SessionGeneration(gen1.0 + 99),
+                position_ms: 500_000,
+            },
+            230,
+        );
+        assert!(ctrl.snapshot().seeking);
+        assert_eq!(ctrl.snapshot().position_ms, 240_000);
+
+        // Matching SeekCompleted settles decoder-confirmed keyframe position.
+        ctrl.on_backend_event(
+            BackendEvent::SeekCompleted {
+                generation: gen1,
+                position_ms: 239_840,
+            },
+            260,
+        );
+        assert!(!ctrl.snapshot().seeking);
+        assert_eq!(ctrl.snapshot().position_ms, 239_840);
     }
 }

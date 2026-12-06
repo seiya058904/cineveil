@@ -141,6 +141,22 @@ fn app_now_ms(boot: Instant) -> u64 {
     boot.elapsed().as_millis() as u64
 }
 
+fn format_seek_osd(delta_ms: i64) -> String {
+    let sign = if delta_ms >= 0 { "+" } else { "-" };
+    let total_secs = delta_ms.unsigned_abs() / 1000;
+    if total_secs >= 60 {
+        let mins = total_secs / 60;
+        let secs = total_secs % 60;
+        if secs == 0 {
+            format!("{sign}{mins}m")
+        } else {
+            format!("{sign}{mins}m {secs:02}s")
+        }
+    } else {
+        format!("{sign}{total_secs}s")
+    }
+}
+
 /// Rasterize Cineveil's original dark-slate + warm-amber play prism icon (48x48 RGBA)
 /// for Windows titlebar and taskbar identity with zero extra image crate dependencies.
 fn create_cineveil_window_icon() -> Option<Icon> {
@@ -452,6 +468,8 @@ fn main() {
     let mut is_pip = false;
     let mut pre_pip_size: Option<LogicalSize<f64>> = None;
     let mut overlay_hidden_for_playback = false;
+    let mut pending_overlay_hide_at_ms: Option<u64> = None;
+    let mut pending_video_click_at_ms: Option<u64> = None;
     let mut last_telemetry = VideoTelemetry::default();
     let mut did_pause_at = false;
     let mut did_open_modal = false;
@@ -546,15 +564,45 @@ fn main() {
             Event::MainEventsCleared => {
                 let now = app_now_ms(boot);
 
-                // Auto-hide controls & hide overlay completely during unobstructed video playback.
+                // Auto-hide controls smoothly: start CSS 220ms fade-out first, then SW_HIDE
+                // the WebView2 overlay after the transition completes (0ms in reduced motion)
+                // so fade-out stays visually fluid while hidden playback preserves 0.0ms WebView2 CPU.
                 if view_mode_player && controller.controls_mut().tick(now) {
                     push_state(&webview, &mut controller, false, false);
                     if !overlay_hidden_for_playback
                         && controller.snapshot().state == PlaybackState::Playing
                     {
+                        if controller.settings().reduced_motion {
+                            pending_overlay_hide_at_ms = None;
+                            overlay_hidden_for_playback = true;
+                            set_window_visible_no_activate(overlay_hwnd, false);
+                        } else {
+                            pending_overlay_hide_at_ms = Some(now.saturating_add(230));
+                        }
+                    }
+                }
+
+                if let Some(hide_at) = pending_overlay_hide_at_ms
+                    && now >= hide_at
+                {
+                    pending_overlay_hide_at_ms = None;
+                    if view_mode_player
+                        && !overlay_hidden_for_playback
+                        && controller.controls().controls_hidden
+                        && controller.snapshot().state == PlaybackState::Playing
+                    {
                         overlay_hidden_for_playback = true;
                         set_window_visible_no_activate(overlay_hwnd, false);
                     }
+                }
+
+                // Debounced single-click on hidden-HUD video canvas (cancelled cleanly by double-click).
+                if let Some(click_at) = pending_video_click_at_ms
+                    && now >= click_at
+                {
+                    pending_video_click_at_ms = None;
+                    let _ = controller.toggle_play_pause(now);
+                    push_state(&webview, &mut controller, false, false);
                 }
 
                 // Keep display awake strictly during active video playback.
@@ -573,9 +621,11 @@ fn main() {
                     && now >= pause_ms
                 {
                     did_pause_at = true;
+                    pending_overlay_hide_at_ms = None;
                     let _ = controller.pause(now);
                     if overlay_hidden_for_playback {
                         overlay_hidden_for_playback = false;
+                        sync_overlay_to_client(main_hwnd, overlay_hwnd);
                         set_window_visible_no_activate(overlay_hwnd, true);
                     }
                     push_state(&webview, &mut controller, true, false);
@@ -683,6 +733,12 @@ fn main() {
                     {
                         consider(hide_at);
                     }
+                    if let Some(hide_at) = pending_overlay_hide_at_ms {
+                        consider(hide_at);
+                    }
+                    if let Some(click_at) = pending_video_click_at_ms {
+                        consider(click_at);
+                    }
 
                     if has_cli_timers {
                         if let Some(p) = cli.start_paused_after_ms
@@ -747,6 +803,7 @@ fn main() {
                 }
                 WindowEvent::DroppedFile(path) => {
                     let now = app_now_ms(boot);
+                    pending_overlay_hide_at_ms = None;
                     handle_dropped_path(
                         &path,
                         &mut controller,
@@ -766,26 +823,40 @@ fn main() {
                 let now = app_now_ms(boot);
                 match sys_ev {
                     NativeSystemEvent::WakeOverlay => {
+                        pending_overlay_hide_at_ms = None;
+                        let woke_controls = controller.controls_mut().on_pointer_moved(now);
                         if overlay_hidden_for_playback {
                             overlay_hidden_for_playback = false;
-                            controller.controls_mut().on_pointer_moved(now);
                             sync_overlay_to_client(main_hwnd, overlay_hwnd);
                             set_window_visible_no_activate(overlay_hwnd, true);
+                            push_state(&webview, &mut controller, false, false);
+                        } else if woke_controls {
                             push_state(&webview, &mut controller, false, false);
                         }
                     }
                     NativeSystemEvent::VideoClick => {
+                        pending_overlay_hide_at_ms = None;
+                        let woke = controller.controls_mut().on_user_interaction(now);
                         if overlay_hidden_for_playback {
                             overlay_hidden_for_playback = false;
-                            controller.controls_mut().on_user_interaction(now);
                             sync_overlay_to_client(main_hwnd, overlay_hwnd);
                             set_window_visible_no_activate(overlay_hwnd, true);
+                            push_state(&webview, &mut controller, false, false);
+                        } else if woke {
+                            push_state(&webview, &mut controller, false, false);
                         }
-                        let _ = controller.toggle_play_pause(now);
-                        push_state(&webview, &mut controller, false, false);
+                        // Debounce single click by 210ms so double-click enters fullscreen cleanly
+                        // without spuriously toggling play/pause first.
+                        pending_video_click_at_ms = Some(now.saturating_add(210));
                     }
                     NativeSystemEvent::VideoDoubleClick => {
+                        pending_video_click_at_ms = None;
+                        pending_overlay_hide_at_ms = None;
                         let fs = main_window.fullscreen().is_none();
+                        if fs && is_pip {
+                            is_pip = false;
+                            main_window.set_always_on_top(false);
+                        }
                         main_window.set_fullscreen(fs.then_some(Fullscreen::Borderless(None)));
                         sync_overlay_to_client(main_hwnd, overlay_hwnd);
                         send_to_ui(
@@ -795,6 +866,29 @@ fn main() {
                                 pip: is_pip,
                             },
                         );
+                    }
+                    NativeSystemEvent::VideoRightClick => {
+                        pending_overlay_hide_at_ms = None;
+                        controller.controls_mut().on_user_interaction(now);
+                        if overlay_hidden_for_playback {
+                            overlay_hidden_for_playback = false;
+                            sync_overlay_to_client(main_hwnd, overlay_hwnd);
+                            set_window_visible_no_activate(overlay_hwnd, true);
+                        }
+                        push_state(&webview, &mut controller, false, false);
+                    }
+                    NativeSystemEvent::WheelVolume(delta) => {
+                        pending_overlay_hide_at_ms = None;
+                        if let Ok(v) = controller.adjust_volume(delta) {
+                            controller.controls_mut().on_user_interaction(now);
+                            if overlay_hidden_for_playback {
+                                overlay_hidden_for_playback = false;
+                                sync_overlay_to_client(main_hwnd, overlay_hwnd);
+                                set_window_visible_no_activate(overlay_hwnd, true);
+                            }
+                            send_to_ui(&webview, &RustToUi::Osd { text: format!("Volume {v}%") });
+                            push_state(&webview, &mut controller, false, false);
+                        }
                     }
                     NativeSystemEvent::MediaPlayPause => {
                         let _ = controller.toggle_play_pause(now);
@@ -889,6 +983,7 @@ fn main() {
                 }
                 if let Some(be) = ev.into_backend_event() {
                     let is_position_only = matches!(be, BackendEvent::PositionChanged { .. });
+                    let is_seek_completed = matches!(be, BackendEvent::SeekCompleted { .. });
                     let prev_state = controller.snapshot().state;
                     controller.on_backend_event(be, now);
                     let cur_state = controller.snapshot().state;
@@ -905,19 +1000,25 @@ fn main() {
                     }
 
                     // Ensure overlay reappears cleanly whenever playback pauses, ends, or errors.
-                    if overlay_hidden_for_playback && cur_state != PlaybackState::Playing {
-                        overlay_hidden_for_playback = false;
-                        sync_overlay_to_client(main_hwnd, overlay_hwnd);
-                        set_window_visible_no_activate(overlay_hwnd, true);
+                    if cur_state != PlaybackState::Playing {
+                        pending_overlay_hide_at_ms = None;
+                        if overlay_hidden_for_playback {
+                            overlay_hidden_for_playback = false;
+                            sync_overlay_to_client(main_hwnd, overlay_hwnd);
+                            set_window_visible_no_activate(overlay_hwnd, true);
+                        }
                     }
                     if ui_ready {
                         // Zero-IPC optimization: skip continuous UI state pushes while the
                         // overlay is hidden during unobstructed video playback, and throttle
-                        // visible continuous position ticks to ~8 Hz.
-                        let skip_hidden =
-                            overlay_hidden_for_playback && cur_state == PlaybackState::Playing && !state_changed;
+                        // visible continuous position ticks to ~8 Hz (never throttling SeekCompleted).
+                        let skip_hidden = overlay_hidden_for_playback
+                            && cur_state == PlaybackState::Playing
+                            && !state_changed
+                            && !is_seek_completed;
                         let skip_throttled = is_position_only
                             && !state_changed
+                            && !is_seek_completed
                             && now.saturating_sub(last_pos_ui_push_ms) < 120;
                         if !skip_hidden && !skip_throttled {
                             last_pos_ui_push_ms = now;
@@ -1014,30 +1115,45 @@ fn main() {
                     }
                     UiCommand::SetViewMode { mode } => {
                         view_mode_player = mode == "player";
-                        if !view_mode_player && overlay_hidden_for_playback {
-                            overlay_hidden_for_playback = false;
-                            set_window_visible_no_activate(overlay_hwnd, true);
+                        if !view_mode_player {
+                            pending_overlay_hide_at_ms = None;
+                            if overlay_hidden_for_playback {
+                                overlay_hidden_for_playback = false;
+                                sync_overlay_to_client(main_hwnd, overlay_hwnd);
+                                set_window_visible_no_activate(overlay_hwnd, true);
+                            }
                         }
                     }
                     UiCommand::SetHudBlocked { blocked } => {
                         controller.controls_mut().is_panel_or_popup_open = blocked;
-                        if blocked && overlay_hidden_for_playback {
-                            overlay_hidden_for_playback = false;
-                            set_window_visible_no_activate(overlay_hwnd, true);
+                        if blocked {
+                            pending_overlay_hide_at_ms = None;
+                            if overlay_hidden_for_playback {
+                                overlay_hidden_for_playback = false;
+                                sync_overlay_to_client(main_hwnd, overlay_hwnd);
+                                set_window_visible_no_activate(overlay_hwnd, true);
+                            }
                         }
                     }
                     UiCommand::SetPointerOverControls { over } => {
                         controller.controls_mut().is_pointer_over_controls = over;
-                        if !over {
+                        if over {
+                            pending_overlay_hide_at_ms = None;
+                            if controller.controls_mut().on_user_interaction(now) {
+                                push_state(&webview, &mut controller, false, false);
+                            }
+                        } else {
                             controller.controls_mut().on_user_interaction(now);
                         }
                     }
                     UiCommand::PointerMoved => {
+                        pending_overlay_hide_at_ms = None;
                         if controller.controls_mut().on_pointer_moved(now) {
                             push_state(&webview, &mut controller, false, false);
                         }
                     }
                     UiCommand::UserActivity => {
+                        pending_overlay_hide_at_ms = None;
                         if controller.controls_mut().on_user_interaction(now) {
                             push_state(&webview, &mut controller, false, false);
                         }
@@ -1222,11 +1338,18 @@ fn main() {
                         push_state(&webview, &mut controller, false, false);
                     }
                     UiCommand::SeekAbsoluteMs { position_ms } => {
-                        let _ = controller.seek_absolute_ms(position_ms);
+                        let _ = controller.seek_absolute_ms_at(position_ms, now);
                         push_state(&webview, &mut controller, false, false);
                     }
                     UiCommand::SeekRelativeMs { delta_ms } => {
-                        let _ = controller.seek_relative_ms(delta_ms, now);
+                        if let Ok((_, cumulative)) = controller.seek_relative_ms(delta_ms, now) {
+                            send_to_ui(
+                                &webview,
+                                &RustToUi::Osd {
+                                    text: format_seek_osd(cumulative),
+                                },
+                            );
+                        }
                         push_state(&webview, &mut controller, false, false);
                     }
                     UiCommand::JumpToChapter { index } => {
@@ -1817,5 +1940,13 @@ mod security_and_ui_guards {
     #[test]
     fn programmatic_cineveil_window_icon_builds_cleanly() {
         assert!(create_cineveil_window_icon().is_some());
+    }
+
+    #[test]
+    fn seek_osd_formatter_formats_seconds_and_minutes() {
+        assert_eq!(format_seek_osd(10_000), "+10s");
+        assert_eq!(format_seek_osd(-20_000), "-20s");
+        assert_eq!(format_seek_osd(60_000), "+1m");
+        assert_eq!(format_seek_osd(-95_000), "-1m 35s");
     }
 }
