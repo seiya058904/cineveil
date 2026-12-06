@@ -20,3 +20,17 @@
 - **Status**: Accepted
 - **Decision**: Inherit Screenbox ADR-0001's separation of rebuildable caches (`library_folders`, `media_records`, `playback_progress`, `recent_entries`) from durable user data (`playlists`, `playlist_items`) in a fresh `cineveil.db` (WAL mode, `foreign_keys=ON`, `PRAGMA user_version` migrations, strict `SQLITE_CORRUPT`/`SQLITE_NOTADB` quarantine + row-by-row salvage). Omit Screenbox's legacy `.bin`/UWP JSON migration code.
 - **Rationale**: Protects user playlists from schema drift and transient locks while keeping persistence clean for a brand-new desktop product.
+
+## DEC-0004: Native Playback & DirectComposition Owned Overlay Architecture
+- **Date**: 2026-12-06
+- **Stage**: Stage 1
+- **Status**: Accepted (Empirically Verified — see `docs/STAGE1_PROTOTYPE_REPORT.md`)
+- **Decision**:
+  1. **Media Engine**: Use dynamically loaded **`libmpv-2.dll`** (`vo=gpu-next`, `gpu-api=d3d11`, `hwdec=auto-safe`, automatic fallback to `vo=gpu`) via a narrow `unsafe`-isolated `cineveil-engine::ffi` boundary with monotonic `SessionGeneration` fencing. Zero video frames ever cross IPC/JSON/Base64.
+  2. **Windowing & Overlay Composition**: Use a native Win32 **`MainHWND`** (`tao` + `windows-sys` DWM dark chrome + rounded corners + native Windows 11 Snap/resize) hosting `libmpv`'s DXGI Flip-Model swapchain directly, paired with a synchronized **owned transparent DirectComposition `wry` WebView2 overlay** (`with_owner_window`, `with_transparent(true)`, `with_no_redirection_bitmap(true)`, `with_undecorated_shadow(false)`, `with_skip_taskbar(true)`).
+  3. **Immersive Playback & HDR Safety**: When controls auto-hide during playback, hide the overlay window so `libmpv`'s DXGI swapchain presents unobstructed with zero overlay GPU cost and zero HDR color conversion interference.
+- **Rejected Alternatives**:
+  - Single-HWND `WS_CHILD` WebView2 over `VideoChildHost`: empirically failed due to Win32 child-HWND airspace opaque white backdrop clipping.
+  - `mpv_render_context` OpenGL FBO + native GL UI: loses `vo=gpu-next`/`libplacebo` D3D11 HDR swapchain and degrades Windows AMD/Intel OpenGL efficiency.
+  - Full Tauri 2 macro/bundler wrapper: restricts low-level Win32 owned-overlay synchronization while using the exact same `tao` + `wry` crates underneath.
+
