@@ -164,22 +164,40 @@ const ASSOCIATED_EXTENSIONS: &[&str] = &[
 /// Register per-user Windows file associations (`HKCU\Software\Classes`) so Cineveil appears
 /// in Windows Explorer's "Open with" menu without requiring administrator privileges.
 pub fn register_user_file_associations(exe_path: &Path) -> Result<usize, String> {
+    register_user_file_associations_with_prog_id(exe_path, PROG_ID)
+}
+
+/// Check whether Cineveil's per-user `HKCU` ProgID is currently registered.
+#[must_use]
+pub fn are_user_file_associations_registered() -> bool {
+    are_user_file_associations_registered_for_prog_id(PROG_ID)
+}
+
+/// Reversibly remove Cineveil's per-user `HKCU` file associations (`OpenWithProgids` & ProgID).
+pub fn unregister_user_file_associations() -> Result<usize, String> {
+    unregister_user_file_associations_with_prog_id(PROG_ID)
+}
+
+fn register_user_file_associations_with_prog_id(
+    exe_path: &Path,
+    prog_id: &str,
+) -> Result<usize, String> {
     let exe_str = exe_path.to_string_lossy();
     let command = format!("\"{exe_str}\" \"%1\"");
 
     set_hkcu_default_sz(
-        &format!("Software\\Classes\\{PROG_ID}"),
+        &format!("Software\\Classes\\{prog_id}"),
         "Cineveil Media File",
     )?;
     set_hkcu_default_sz(
-        &format!("Software\\Classes\\{PROG_ID}\\shell\\open\\command"),
+        &format!("Software\\Classes\\{prog_id}\\shell\\open\\command"),
         &command,
     )?;
 
     for ext in ASSOCIATED_EXTENSIONS {
         set_hkcu_named_sz(
             &format!("Software\\Classes\\{ext}\\OpenWithProgids"),
-            PROG_ID,
+            prog_id,
             "",
         )?;
     }
@@ -187,11 +205,9 @@ pub fn register_user_file_associations(exe_path: &Path) -> Result<usize, String>
     Ok(ASSOCIATED_EXTENSIONS.len())
 }
 
-/// Check whether Cineveil's per-user `HKCU` ProgID is currently registered.
-#[must_use]
-pub fn are_user_file_associations_registered() -> bool {
+fn are_user_file_associations_registered_for_prog_id(prog_id: &str) -> bool {
     let subkey_w = wide_null(&format!(
-        "Software\\Classes\\{PROG_ID}\\shell\\open\\command"
+        "Software\\Classes\\{prog_id}\\shell\\open\\command"
     ));
     let mut hkey: HKEY = std::ptr::null_mut();
     // SAFETY: Read-only probe of HKCU subkey existence.
@@ -207,21 +223,20 @@ pub fn are_user_file_associations_registered() -> bool {
     }
 }
 
-/// Reversibly remove Cineveil's per-user `HKCU` file associations (`OpenWithProgids` & ProgID).
-pub fn unregister_user_file_associations() -> Result<usize, String> {
-    let prog_subkey = wide_null(&format!("Software\\Classes\\{PROG_ID}"));
+fn unregister_user_file_associations_with_prog_id(prog_id: &str) -> Result<usize, String> {
+    let prog_subkey = wide_null(&format!("Software\\Classes\\{prog_id}"));
     // SAFETY: Removes strictly Cineveil's own ProgID subtree under HKCU\Software\Classes.
     let rc = unsafe { RegDeleteTreeW(HKEY_CURRENT_USER, prog_subkey.as_ptr()) };
     if rc != 0 && rc != ERROR_FILE_NOT_FOUND {
-        return Err(format!("RegDeleteTreeW({PROG_ID}) failed with code {rc}"));
+        return Err(format!("RegDeleteTreeW({prog_id}) failed with code {rc}"));
     }
 
-    let val_w = wide_null(PROG_ID);
+    let val_w = wide_null(prog_id);
     let mut cleaned = 0usize;
     for ext in ASSOCIATED_EXTENSIONS {
         let subkey = wide_null(&format!("Software\\Classes\\{ext}\\OpenWithProgids"));
         let mut hkey: HKEY = std::ptr::null_mut();
-        // SAFETY: Opens HKCU OpenWithProgids to remove strictly the `Cineveil.MediaFile` value.
+        // SAFETY: Opens HKCU OpenWithProgids to remove strictly this ProgID value.
         let open_rc = unsafe {
             RegOpenKeyExW(
                 HKEY_CURRENT_USER,
@@ -336,5 +351,34 @@ mod tests {
                 .and_then(|n| n.to_str())
                 .is_some_and(|n| n == "Cineveil" || n == "screenshots")
         );
+    }
+
+    #[test]
+    fn hkcu_file_associations_roundtrip_cleanly_without_leftovers() {
+        let test_prog_id = format!("Cineveil.TestAssoc.{}", std::process::id());
+        assert!(!are_user_file_associations_registered_for_prog_id(
+            &test_prog_id
+        ));
+
+        let fake_exe = Path::new(r"C:\Cineveil\cineveil.exe");
+        let registered_count =
+            register_user_file_associations_with_prog_id(fake_exe, &test_prog_id)
+                .expect("HKCU test ProgID registration should succeed");
+        assert_eq!(registered_count, ASSOCIATED_EXTENSIONS.len());
+        assert!(are_user_file_associations_registered_for_prog_id(
+            &test_prog_id
+        ));
+
+        let cleaned = unregister_user_file_associations_with_prog_id(&test_prog_id)
+            .expect("HKCU test ProgID unregistration should succeed");
+        assert_eq!(cleaned, ASSOCIATED_EXTENSIONS.len());
+        assert!(!are_user_file_associations_registered_for_prog_id(
+            &test_prog_id
+        ));
+
+        // Second unregister must be idempotent and leave zero keys.
+        let cleaned_again = unregister_user_file_associations_with_prog_id(&test_prog_id)
+            .expect("idempotent second unregister should succeed");
+        assert_eq!(cleaned_again, 0);
     }
 }

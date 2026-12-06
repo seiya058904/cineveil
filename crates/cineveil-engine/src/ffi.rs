@@ -182,47 +182,54 @@ pub enum FfiError {
 }
 
 impl LibMpvApi {
-    /// Locate and load `libmpv-2.dll` from an explicit path or standard discovery order:
-    /// 1. `CINEVEIL_LIBMPV_PATH` environment variable
-    /// 2. Executable directory (`<exe_dir>/libmpv-2.dll`)
-    /// 3. Development vendor folder (`./vendor/libmpv/libmpv-2.dll` and ancestors)
-    /// 4. Default OS DLL search path (`libmpv-2.dll`)
-    pub fn load(explicit_path: Option<&Path>) -> Result<Arc<Self>, FfiError> {
+    /// Build the ordered, CWD-safe discovery list for `libmpv-2.dll`:
+    /// 1. Explicit path argument (if provided)
+    /// 2. `CINEVEIL_LIBMPV_PATH` environment variable
+    /// 3. Executable directory (`<exe_dir>/libmpv-2.dll`, `<exe_dir>/runtime/libmpv-2.dll`)
+    /// 4. Development workspace vendor folder anchored strictly to `<exe_dir>` ancestors
+    ///    containing `Cargo.toml` (`<workspace>/vendor/libmpv/libmpv-2.dll`)
+    ///
+    /// Untrusted `current_dir()` and bare `"libmpv-2.dll"` lookups are intentionally excluded
+    /// to prevent Windows DLL search-order hijacking when opening media from Downloads/temp dirs.
+    pub(crate) fn discover_candidates(explicit_path: Option<&Path>) -> Vec<PathBuf> {
         let mut candidates: Vec<PathBuf> = Vec::new();
-
         if let Some(path) = explicit_path {
             candidates.push(path.to_path_buf());
-        } else {
-            if let Ok(env_path) = std::env::var("CINEVEIL_LIBMPV_PATH")
-                && !env_path.trim().is_empty()
-            {
-                candidates.push(PathBuf::from(env_path));
-            }
-            if let Ok(exe) = std::env::current_exe()
-                && let Some(exe_dir) = exe.parent()
-            {
-                candidates.push(exe_dir.join("libmpv-2.dll"));
-                candidates.push(exe_dir.join("runtime").join("libmpv-2.dll"));
-            }
-            if let Ok(cwd) = std::env::current_dir() {
-                for ancestor in cwd.ancestors().take(5) {
+            return candidates;
+        }
+        if let Ok(env_path) = std::env::var("CINEVEIL_LIBMPV_PATH")
+            && !env_path.trim().is_empty()
+        {
+            candidates.push(PathBuf::from(env_path));
+        }
+        if let Ok(exe) = std::env::current_exe()
+            && let Some(exe_dir) = exe.parent()
+        {
+            candidates.push(exe_dir.join("libmpv-2.dll"));
+            candidates.push(exe_dir.join("runtime").join("libmpv-2.dll"));
+            for ancestor in exe_dir.ancestors().take(6) {
+                if ancestor.join("Cargo.toml").is_file() {
                     candidates.push(ancestor.join("vendor").join("libmpv").join("libmpv-2.dll"));
                 }
             }
-            candidates.push(PathBuf::from("libmpv-2.dll"));
         }
+        candidates
+    }
 
+    /// Locate and load `libmpv-2.dll` using CWD-safe path discovery.
+    pub fn load(explicit_path: Option<&Path>) -> Result<Arc<Self>, FfiError> {
+        let candidates = Self::discover_candidates(explicit_path);
         let mut last_err = String::from("no candidate found");
         let mut searched_list = Vec::with_capacity(candidates.len());
 
         for candidate in candidates {
             searched_list.push(candidate.display().to_string());
-            let is_bare_name = candidate.components().count() == 1;
-            if !is_bare_name && !candidate.is_file() {
+            if !candidate.is_absolute() || !candidate.is_file() {
                 continue;
             }
-            // SAFETY: Loading an audited shared library from explicit/discovered path;
-            // all symbols are individually validated below against `mpv/client.h` v2.7 ABI.
+            // SAFETY: Loading an audited shared library from an absolute, executable-anchored
+            // or explicitly configured path; every symbol is individually validated below
+            // against `mpv/client.h` v2.7 ABI.
             match unsafe { Library::new(&candidate) } {
                 Ok(lib) => return Self::bind_symbols(lib, candidate),
                 Err(err) => {
@@ -727,4 +734,29 @@ pub enum RawEvent {
         value: PropertyValue,
     },
     Other(i32),
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn dll_discovery_never_emits_bare_relative_name() {
+        let candidates = LibMpvApi::discover_candidates(None);
+        assert!(
+            !candidates.is_empty(),
+            "expected at least executable-anchored libmpv candidates"
+        );
+        for candidate in &candidates {
+            assert!(
+                candidate.is_absolute(),
+                "security guard: libmpv candidate must be absolute (got {})",
+                candidate.display()
+            );
+            assert!(
+                candidate.components().count() > 1,
+                "security guard: bare DLL filename lookup is forbidden"
+            );
+        }
+    }
 }

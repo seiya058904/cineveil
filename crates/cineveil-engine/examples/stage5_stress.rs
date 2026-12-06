@@ -147,11 +147,37 @@ fn main() {
     );
     seek_latencies_ms.sort_by(|a, b| a.total_cmp(b));
     println!(
-        "SEEK_STORM count=50 median_ms={:.3} p95_ms={:.3} max_ms={:.3} state={:?}",
+        "SEEK_STORM_DISPATCH count=50 median_ms={:.3} p95_ms={:.3} max_ms={:.3} state={:?}",
         percentile(&seek_latencies_ms, 50.0),
         percentile(&seek_latencies_ms, 95.0),
         seek_latencies_ms.last().copied().unwrap_or(0.0),
         ctrl.snapshot().state
+    );
+
+    // 1b. Honest end-to-end SeekCompleted latency (waiting for actual libmpv SeekCompleted!)
+    println!("=== 1b. Real End-to-End 4K SeekCompleted Latency (20 seeks) ===");
+    let mut seek_done_ms = Vec::with_capacity(20);
+    for i in 0..20u64 {
+        let target_ms = (((i + 1) * 530) % 10_500) as i64;
+        let t0 = Instant::now();
+        ctrl.seek_absolute_ms_at(target_ms, 10_000 + i * 200)
+            .expect("seek_absolute_ms_at");
+        let completed = wait_until(&events, &mut ctrl, Duration::from_secs(3), |c| {
+            !c.snapshot().seeking
+        });
+        assert!(
+            completed,
+            "SeekCompleted timed out on seek #{i} -> {target_ms}ms"
+        );
+        seek_done_ms.push(t0.elapsed().as_secs_f64() * 1000.0);
+    }
+    seek_done_ms.sort_by(|a, b| a.total_cmp(b));
+    println!(
+        "SEEK_COMPLETED_4K count=20 min_ms={:.2} median_ms={:.2} p95_ms={:.2} max_ms={:.2}",
+        seek_done_ms.first().copied().unwrap_or(0.0),
+        percentile(&seek_done_ms, 50.0),
+        percentile(&seek_done_ms, 95.0),
+        seek_done_ms.last().copied().unwrap_or(0.0),
     );
 
     // 2. Corrupt subtitle injection resilience
