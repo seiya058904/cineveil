@@ -1,4 +1,4 @@
-/* Cineveil Frontend Controller — zero external frameworks, zero innerHTML XSS,
+/* Cineveil Frontend Controller — zero external frameworks, safe DOM-only rendering,
  * typed JSON IPC to Rust core, Screenbox-grade keyboard & scrubbing ergonomics.
  */
 (function () {
@@ -205,7 +205,7 @@
     if (volSlider) volSlider.max = String(settings.max_volume || 150);
   }
 
-  // ---- Renderers (strictly DOM APIs, zero innerHTML injection) ----
+  // ---- Renderers (strictly safe DOM APIs, zero HTML string injection) ----
 
   function renderPlayer() {
     const s = state.snapshot;

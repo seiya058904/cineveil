@@ -95,6 +95,16 @@ impl ControlsState {
         true
     }
 
+    /// Return the absolute monotonic timestamp (ms) when controls should next auto-hide,
+    /// or `None` if auto-hide is currently blocked or controls are already hidden.
+    #[must_use]
+    pub fn next_auto_hide_deadline_ms(&self) -> Option<u64> {
+        if self.controls_hidden || !self.can_auto_hide() {
+            return None;
+        }
+        Some(self.last_activity_ms.saturating_add(self.hide_delay_ms))
+    }
+
     /// Wake controls on pointer motion unless inside the 400ms synthetic-move guard window.
     pub fn on_pointer_moved(&mut self, now_ms: u64) -> bool {
         if now_ms < self.pointer_override_until_ms {

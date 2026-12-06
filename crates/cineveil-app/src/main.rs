@@ -17,7 +17,7 @@ use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use cineveil_core::PlaybackState;
-use cineveil_core::controller::{AppNotification, PlayerController};
+use cineveil_core::controller::{AppNotification, BackendEvent, PlayerController};
 use cineveil_core::library::{discover_neighboring_media, scan_folders};
 use cineveil_core::media::{MediaKind, is_supported_subtitle, media_kind_for_path};
 use cineveil_core::persistence::{
@@ -34,8 +34,9 @@ use cineveil_platform::{
     set_window_visible_no_activate, style_cinema_window, sync_overlay_to_client,
 };
 use ipc::{RustToUi, UiCommand};
+use std::sync::atomic::AtomicU64;
 use tao::dpi::LogicalSize;
-use tao::event::{Event, StartCause, WindowEvent};
+use tao::event::{Event, WindowEvent};
 use tao::event_loop::{ControlFlow, EventLoopBuilder};
 use tao::platform::windows::{EventLoopBuilderExtWindows, WindowBuilderExtWindows};
 use tao::window::{Fullscreen, Icon, Window, WindowBuilder};
@@ -43,7 +44,7 @@ use tracing::{error, info, warn};
 use tracing_subscriber::EnvFilter;
 use wry::http::Response;
 use wry::raw_window_handle::{HasWindowHandle, RawWindowHandle};
-use wry::{WebView, WebViewBuilder};
+use wry::{Theme, WebContext, WebView, WebViewBuilder, WebViewBuilderExtWindows};
 
 const INDEX_HTML: &str = include_str!("../ui/index.html");
 const TOKENS_CSS: &str = include_str!("../ui/tokens.css");
@@ -122,8 +123,11 @@ fn raw_hwnd(window: &Window) -> isize {
     }
 }
 
+static UI_IPC_PUSH_COUNT: AtomicU64 = AtomicU64::new(0);
+
 fn send_to_ui(webview: &WebView, msg: &RustToUi) {
     if let Ok(json) = serde_json::to_string(msg) {
+        UI_IPC_PUSH_COUNT.fetch_add(1, Ordering::Relaxed);
         let script = format!("window.__cineveilReceive && window.__cineveilReceive({json});");
         let _ = webview.evaluate_script(&script);
     }
@@ -334,8 +338,19 @@ fn main() {
 
     let ipc_proxy = proxy.clone();
     let proto_thumbs = Arc::clone(&thumb_cache);
-    let webview = WebViewBuilder::new()
+    let wv_data_dir = data_dir.join("webview2");
+    let _ = std::fs::create_dir_all(&wv_data_dir);
+    let mut web_context = WebContext::new(Some(wv_data_dir));
+    let webview = WebViewBuilder::new_with_web_context(&mut web_context)
         .with_transparent(true)
+        .with_theme(Theme::Dark)
+        .with_default_context_menus(false)
+        .with_browser_accelerator_keys(false)
+        .with_additional_browser_args(
+            "--disable-features=msWebOOUI,msPdfOOUI,msSmartScreenProtection,Translate,OptimizationHints,MediaRouter \
+             --disable-background-networking --disable-component-update --disable-domain-reliability \
+             --disable-sync --no-default-browser-check --renderer-process-limit=1",
+        )
         .with_custom_protocol("cineveil".to_owned(), move |_id, req| {
             let path = req.uri().path();
             if let Some(key) = path.strip_prefix("/thumb/") {
@@ -397,9 +412,11 @@ fn main() {
     )
     .expect("failed to initialize libmpv engine (ensure libmpv-2.dll is present)");
 
+    let init_ms = boot.elapsed().as_secs_f64() * 1000.0;
     info!(
         vo = engine.active_vo_config(),
         dpi = main_window.scale_factor(),
+        init_ms = format_args!("{init_ms:.1}"),
         data_dir = %data_dir.display(),
         "Cineveil initialized"
     );
@@ -409,6 +426,9 @@ fn main() {
     let scan_cancel = Arc::new(AtomicBool::new(false));
 
     let mut ui_ready = false;
+    let mut ui_ready_ms: Option<f64> = None;
+    let mut first_frame_ms: Option<f64> = None;
+    let mut last_pos_ui_push_ms: u64 = 0;
     let mut view_mode_player = !cli.initial_files.is_empty();
     let mut is_pip = false;
     let mut pre_pip_size: Option<LogicalSize<f64>> = None;
@@ -420,6 +440,11 @@ fn main() {
     let mut did_resize = false;
     let mut did_fs = false;
     let mut did_restore = false;
+    let has_cli_timers = cli.auto_exit_secs.is_some()
+        || cli.capture_dir.is_some()
+        || cli.start_paused_after_ms.is_some()
+        || cli.open_modal.is_some()
+        || cli.test_transitions;
 
     if !cli.initial_files.is_empty() {
         let now = app_now_ms(boot);
@@ -496,16 +521,18 @@ fn main() {
         };
 
     event_loop.run(move |event, _, control_flow| {
-        *control_flow = ControlFlow::WaitUntil(Instant::now() + Duration::from_millis(50));
+        let _keep_web_context_alive = &web_context;
 
         match event {
-            Event::NewEvents(StartCause::ResumeTimeReached { .. }) => {
+            Event::MainEventsCleared => {
                 let now = app_now_ms(boot);
 
                 // Auto-hide controls & hide overlay completely during unobstructed video playback.
                 if view_mode_player && controller.controls_mut().tick(now) {
                     push_state(&webview, &mut controller, false, false);
-                    if !overlay_hidden_for_playback && controller.snapshot().state == PlaybackState::Playing {
+                    if !overlay_hidden_for_playback
+                        && controller.snapshot().state == PlaybackState::Playing
+                    {
                         overlay_hidden_for_playback = true;
                         set_window_visible_no_activate(overlay_hwnd, false);
                     }
@@ -519,11 +546,6 @@ fn main() {
                     keep_awake.acquire();
                 } else if !want_awake && keep_awake.is_active() {
                     keep_awake.release();
-                }
-
-                // Keep owned overlay locked to main window client rect when visible.
-                if !overlay_hidden_for_playback {
-                    sync_overlay_to_client(main_hwnd, overlay_hwnd);
                 }
 
                 // Verification automation hooks (only active when CLI verification flags passed).
@@ -611,9 +633,70 @@ fn main() {
                         snap.position_ms,
                         snap.duration_ms
                     );
+                    println!(
+                        "CINEVEIL_TIMING init_ms={:.2} ui_ready_ms={:.2} first_frame_ms={:.2} ui_ipc_pushes={} overlay_hidden={}",
+                        init_ms,
+                        ui_ready_ms.unwrap_or(-1.0),
+                        first_frame_ms.unwrap_or(-1.0),
+                        UI_IPC_PUSH_COUNT.load(Ordering::Relaxed),
+                        overlay_hidden_for_playback
+                    );
                     controller.flush_progress_to_disk();
                     let _ = controller.settings().save_atomic(&settings_path);
                     *control_flow = ControlFlow::Exit;
+                }
+
+                // Compute exact next absolute deadline (never pushed back by incoming Engine events!).
+                if *control_flow != ControlFlow::Exit {
+                    let mut next_deadline: Option<Instant> = None;
+                    let mut consider = |target_ms: u64| {
+                        let inst = boot + Duration::from_millis(target_ms);
+                        next_deadline = Some(match next_deadline {
+                            Some(cur) if cur <= inst => cur,
+                            _ => inst,
+                        });
+                    };
+
+                    if view_mode_player
+                        && !overlay_hidden_for_playback
+                        && controller.snapshot().state == PlaybackState::Playing
+                        && let Some(hide_at) = controller.controls().next_auto_hide_deadline_ms()
+                    {
+                        consider(hide_at);
+                    }
+
+                    if has_cli_timers {
+                        if let Some(p) = cli.start_paused_after_ms
+                            && !did_pause_at
+                        {
+                            consider(p);
+                        }
+                        if cli.open_modal.is_some() && !did_open_modal {
+                            consider(1400);
+                        }
+                        if cli.capture_dir.is_some() && !did_capture {
+                            consider(2200);
+                        }
+                        if cli.test_transitions {
+                            if !did_resize {
+                                consider(1200);
+                            }
+                            if !did_fs {
+                                consider(2200);
+                            }
+                            if !did_restore {
+                                consider(3200);
+                            }
+                        }
+                        if let Some(secs) = cli.auto_exit_secs {
+                            consider(secs.saturating_mul(1000));
+                        }
+                    }
+
+                    *control_flow = match next_deadline {
+                        Some(deadline) => ControlFlow::WaitUntil(deadline),
+                        None => ControlFlow::Wait,
+                    };
                 }
             }
 
@@ -759,6 +842,9 @@ fn main() {
                 if let EngineEvent::VideoReconfig { ref telemetry, .. } = ev {
                     last_telemetry = (**telemetry).clone();
                     if last_telemetry.width > 0 {
+                        if first_frame_ms.is_none() {
+                            first_frame_ms = Some(boot.elapsed().as_secs_f64() * 1000.0);
+                        }
                         let loc = controller.snapshot().current_location;
                         if !loc.is_empty()
                             && thumb_cache.existing_key(&loc).is_none()
@@ -773,7 +859,7 @@ fn main() {
                             }
                         }
                     }
-                    if ui_ready {
+                    if ui_ready && !overlay_hidden_for_playback {
                         send_to_ui(
                             &webview,
                             &RustToUi::Telemetry {
@@ -783,9 +869,22 @@ fn main() {
                     }
                 }
                 if let Some(be) = ev.into_backend_event() {
+                    let is_position_only = matches!(be, BackendEvent::PositionChanged { .. });
                     let prev_state = controller.snapshot().state;
                     controller.on_backend_event(be, now);
                     let cur_state = controller.snapshot().state;
+                    let state_changed = prev_state != cur_state;
+
+                    // Update keep-awake immediately on playback state transitions.
+                    let want_awake = controller.settings().keep_display_awake
+                        && cur_state == PlaybackState::Playing
+                        && !controller.controls().is_audio_only;
+                    if want_awake && !keep_awake.is_active() {
+                        keep_awake.acquire();
+                    } else if !want_awake && keep_awake.is_active() {
+                        keep_awake.release();
+                    }
+
                     // Ensure overlay reappears cleanly whenever playback pauses, ends, or errors.
                     if overlay_hidden_for_playback && cur_state != PlaybackState::Playing {
                         overlay_hidden_for_playback = false;
@@ -793,7 +892,18 @@ fn main() {
                         set_window_visible_no_activate(overlay_hwnd, true);
                     }
                     if ui_ready {
-                        push_state(&webview, &mut controller, prev_state != cur_state, false);
+                        // Zero-IPC optimization: skip continuous UI state pushes while the
+                        // overlay is hidden during unobstructed video playback, and throttle
+                        // visible continuous position ticks to ~8 Hz.
+                        let skip_hidden =
+                            overlay_hidden_for_playback && cur_state == PlaybackState::Playing && !state_changed;
+                        let skip_throttled = is_position_only
+                            && !state_changed
+                            && now.saturating_sub(last_pos_ui_push_ms) < 120;
+                        if !skip_hidden && !skip_throttled {
+                            last_pos_ui_push_ms = now;
+                            push_state(&webview, &mut controller, state_changed, false);
+                        }
                     }
                 }
             }
@@ -835,6 +945,9 @@ fn main() {
                 match cmd {
                     UiCommand::Ready => {
                         ui_ready = true;
+                        if ui_ready_ms.is_none() {
+                            ui_ready_ms = Some(boot.elapsed().as_secs_f64() * 1000.0);
+                        }
                         let (recent, library, playlists) = if let Some(db) = controller.db() {
                             let recent = db.load_recent_entries(MAX_RECENT_ENTRIES).unwrap_or_default();
                             let mut lib = db
@@ -1333,5 +1446,50 @@ fn handle_dropped_path<F1, F2>(
                 push_home_data(webview, controller);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod security_and_ui_guards {
+    use super::*;
+
+    #[test]
+    fn frontend_assets_contain_zero_xss_sinks_or_network_telemetry_calls() {
+        for forbidden in [
+            "innerHTML",
+            "outerHTML",
+            "insertAdjacentHTML",
+            "document.write",
+            "eval(",
+            "new Function",
+            "fetch(",
+            "XMLHttpRequest",
+            "WebSocket",
+            "navigator.sendBeacon",
+        ] {
+            assert!(
+                !APP_JS.contains(forbidden),
+                "forbidden sink or network call `{forbidden}` found in app.js"
+            );
+        }
+        for asset in [INDEX_HTML, TOKENS_CSS, STYLES_CSS] {
+            for forbidden in [
+                "src=\"http",
+                "href=\"http",
+                "url(http",
+                "url(\"http",
+                "url('http",
+            ] {
+                assert!(
+                    !asset.contains(forbidden),
+                    "external network asset `{forbidden}` forbidden in offline UI"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn programmatic_cineveil_window_icon_builds_cleanly() {
+        assert!(create_cineveil_window_icon().is_some());
     }
 }

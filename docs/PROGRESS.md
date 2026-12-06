@@ -10,9 +10,29 @@
 | **Stage 1** | Technical Feasibility & Rendering Prototype | **Completed** | `387d6f3` | Proven `libmpv-2.dll` (`vo=gpu-next` + `d3d11va`) on H.264/HEVC 4K/AV1/HDR10/Unicode/corrupt + DirectComposition owned overlay @ 175% DPI, 0 dropped frames |
 | **Stage 2** | Typed Rust Core & Persistence Rebuild | **Completed** | `2813a55` | All 11 contracts implemented in `cineveil-core` + `PlaybackBackend` for `MpvEngine`; 41/41 tests passing (oracle, `proptest`, SQLite page-corruption salvage, live `libmpv` integration) |
 | **Stage 3** | Independent Cinematic UI & Interaction | **Completed** | `a794085` | Zero-dependency embedded HTML/CSS/JS cinema HUD (`cineveil://`), original Cineveil SVG identity, live 4K 175% DPI visual verification across 8 states (0 dropped frames); caught & fixed telemetry modal IPC recursion and 6 visual polish defects |
-| **Stage 4** | Windows-First Daily Playback Workflows | **Completed** (pending commit) | *(next)* | Bounded on-disk LRU `ThumbnailCache` (`64 MiB` / `256` files) with lazy `libmpv` JPEG capture & `/thumb/<key>.jpg` protocol, single-file neighbor auto-enqueue, original 48×48 Cineveil window icon, incremental library pagination, recent duration badges, Win32/desktop/thumbnail unit tests (47/47 passing), `docs/FEATURE_MATRIX.md` |
-| **Stage 5** | Performance Optimization & Adversarial Audit | Pending | — | Multi-round reproducible benchmarks, memory/frame-time/seek latency, fault injection, Unicode/long paths, security audit |
+| **Stage 4** | Windows-First Daily Playback Workflows | **Completed** | `cc7fc1c` | Bounded on-disk LRU `ThumbnailCache` (`64 MiB` / `256` files) with lazy `libmpv` JPEG capture & `/thumb/<key>.jpg` protocol, single-file neighbor auto-enqueue, original 48×48 Cineveil window icon, incremental library pagination, recent duration badges, Win32/desktop/thumbnail unit tests (47/47 passing), `docs/FEATURE_MATRIX.md` |
+| **Stage 5** | Performance Optimization & Adversarial Audit | **Completed** (pending commit) | *(next)* | Reproducible `scripts/bench_cineveil.ps1` & `stage5_stress`; fixed `ControlFlow` timer starvation, implemented event-driven `ControlFlow::Wait` + zero-IPC hidden HUD + lean WebView2 (`wv_cpu_delta` during 4K hidden playback `46.8ms -> 0.0ms`, total WS `-24.6 to -51.5 MB`, 4K first frame `487.8ms` median); passed 50x seek storm, 20x codec/corrupt cycle, 474-char `\\?\` long path, corrupt subs, XSS/offline static guards (49/49 tests); wrote `docs/PERFORMANCE_REPORT.md` |
 | **Stage 6** | Verified Windows x64 Portable Release | Pending | — | Self-contained portable ZIP + DLLs, SHA-256, clean-env launch check, third-party notices, CI workflow, user guide & real screenshots |
+
+## Stage 5 Verification Ledger
+
+- **Performance Benchmarks & Optimizations (`docs/PERFORMANCE_REPORT.md`)**:
+  - Release binary (`--release`, Thin LTO, stripped): **5.16 MiB** (`5,412,352` bytes).
+  - 5-round 4K HEVC 10-bit startup (`scripts/bench_cineveil.ps1`): init **271.41 ms** median (`p95 277.70 ms`), 4K first GPU frame **487.81 ms** median (`p95 491.53 ms`), Idle Home UI ready **308.96 ms**.
+  - Before/After measured improvements:
+    - 4K HEVC 10-bit playback (HUD hidden, 4.2s): `msedgewebview2.exe` CPU delta **`46.8 ms -> 0.0 ms`** (`-100%`), total process-tree Working Set **`549.83 MB -> 525.23 MB`** (`-24.60 MB`), `0` dropped frames.
+    - Paused 4K HEVC: total Working Set **`574.39 MB -> 522.86 MB`** (`-51.53 MB`).
+    - Idle Home: `msedgewebview2.exe` CPU delta **`15.6 ms -> 0.0 ms`**, `cineveil-app.exe` Working Set **`43.44 MB -> 39.61 MB`**.
+  - Caught & resolved real event-loop timer starvation bug during benchmarking by computing fixed absolute monotonic deadlines (`ControlsState::next_auto_hide_deadline_ms`) in `Event::MainEventsCleared`.
+- **Adversarial Stress & Security Audit (`stage5_stress` + `cargo test --workspace`)**:
+  - 50× rapid seek storm (4K HEVC): median **0.002 ms**, p95 **0.024 ms** async dispatch, stayed `Playing`.
+  - 20× multi-codec + HDR10 + AV1 + CJK/Emoji + corrupt cycle: median open **69.8 ms** (p95 **122.9 ms**), 3/3 corrupt files cleanly recovered, teardown **94.39 ms**.
+  - Corrupt `.srt`/`.ass` injection: PASS; Windows **474-char** `\\?\` extended long path playback: PASS.
+  - Static security guards (`cargo test` enforces zero `innerHTML`/`eval`/`fetch`/remote asset URLs), **0** `Command::new` calls, **0** `unsafe` in `cineveil-core`.
+- **Checks Executed**:
+  - `cargo fmt --all -- --check`: PASS
+  - `cargo clippy --workspace --all-targets -- -D warnings`: PASS (0 warnings)
+  - `cargo test --workspace`: PASS (49/49)
 
 ## Stage 4 Verification Ledger
 
