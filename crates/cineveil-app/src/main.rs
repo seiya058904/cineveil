@@ -457,11 +457,9 @@ fn main() {
         .with_default_context_menus(false)
         .with_browser_accelerator_keys(false)
         .with_additional_browser_args(
-            "--disable-features=msWebOOUI,msPdfOOUI,msSmartScreenProtection,Translate,OptimizationHints,MediaRouter,msEdgeCollections,msEdgeSidebar,msEdgeShopping,AutofillServerCommunication,BackForwardCache \
+            "--disable-features=msWebOOUI,msPdfOOUI,msSmartScreenProtection,Translate,OptimizationHints,MediaRouter \
              --disable-background-networking --disable-component-update --disable-domain-reliability \
-             --disable-sync --no-default-browser-check --renderer-process-limit=1 \
-             --disable-webgl --disable-webgl2 --disable-accelerated-video-decode --disable-accelerated-video-encode \
-             --disable-extensions --disable-spell-checking --disable-speech-api",
+             --disable-sync --no-default-browser-check --renderer-process-limit=1",
         )
         .with_custom_protocol("cineveil".to_owned(), move |_id, req| {
             let path = req.uri().path();
