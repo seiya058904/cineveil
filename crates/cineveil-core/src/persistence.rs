@@ -159,6 +159,28 @@ impl CineveilDb {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
+    /// Execute a durable user-data mutation under `PRAGMA synchronous=FULL` so committed
+    /// playlist changes survive OS crash / sudden power loss, then restore `NORMAL` for caches.
+    fn with_full_sync<T, F>(&self, op: F) -> Result<T, PersistenceError>
+    where
+        F: FnOnce(&mut Connection) -> Result<T, PersistenceError>,
+    {
+        let mut conn = self.lock_conn();
+        conn.execute_batch("PRAGMA synchronous=FULL;")?;
+        let res = op(&mut conn);
+        let _ = conn.execute_batch("PRAGMA synchronous=NORMAL;");
+        res
+    }
+
+    /// Flush and truncate the SQLite WAL file into the main database on graceful exit or suspend.
+    pub fn checkpoint(&self) -> Result<(), PersistenceError> {
+        let conn = self.lock_conn();
+        let _: (i64, i64, i64) = conn.query_row("PRAGMA wal_checkpoint(TRUNCATE);", [], |row| {
+            Ok((row.get(0)?, row.get(1)?, row.get(2)?))
+        })?;
+        Ok(())
+    }
+
     fn ensure_schema(db_path: &Path) -> Result<Connection, PersistenceError> {
         let mut conn = open_configured_connection(db_path)?;
         conn.execute_batch(
@@ -316,30 +338,31 @@ impl CineveilDb {
     // ---- Durable Playlists ---------------------------------------------------------------------
 
     pub fn save_playlist(&self, playlist: &PlaylistRecord) -> Result<(), PersistenceError> {
-        let mut conn = self.lock_conn();
-        let tx = conn.transaction()?;
-        tx.execute(
-            "INSERT OR REPLACE INTO playlists (id, display_name, last_updated) VALUES (?1, ?2, ?3);",
-            params![
-                playlist.id,
-                playlist.display_name,
-                playlist.last_updated_unix_ms
-            ],
-        )?;
-        tx.execute(
-            "DELETE FROM playlist_items WHERE playlist_id = ?1;",
-            params![playlist.id],
-        )?;
-        {
-            let mut stmt = tx.prepare_cached(
-                "INSERT INTO playlist_items (playlist_id, path, sort_order) VALUES (?1, ?2, ?3);",
+        self.with_full_sync(|conn| {
+            let tx = conn.transaction()?;
+            tx.execute(
+                "INSERT OR REPLACE INTO playlists (id, display_name, last_updated) VALUES (?1, ?2, ?3);",
+                params![
+                    playlist.id,
+                    playlist.display_name,
+                    playlist.last_updated_unix_ms
+                ],
             )?;
-            for (idx, item) in playlist.items.iter().enumerate() {
-                stmt.execute(params![playlist.id, item.path, idx as i64])?;
+            tx.execute(
+                "DELETE FROM playlist_items WHERE playlist_id = ?1;",
+                params![playlist.id],
+            )?;
+            {
+                let mut stmt = tx.prepare_cached(
+                    "INSERT INTO playlist_items (playlist_id, path, sort_order) VALUES (?1, ?2, ?3);",
+                )?;
+                for (idx, item) in playlist.items.iter().enumerate() {
+                    stmt.execute(params![playlist.id, item.path, idx as i64])?;
+                }
             }
-        }
-        tx.commit()?;
-        Ok(())
+            tx.commit()?;
+            Ok(())
+        })
     }
 
     pub fn load_playlist(&self, id: &str) -> Result<Option<PlaylistRecord>, PersistenceError> {
@@ -424,9 +447,10 @@ impl CineveilDb {
     }
 
     pub fn delete_playlist(&self, id: &str) -> Result<(), PersistenceError> {
-        let conn = self.lock_conn();
-        conn.execute("DELETE FROM playlists WHERE id = ?1;", params![id])?;
-        Ok(())
+        self.with_full_sync(|conn| {
+            conn.execute("DELETE FROM playlists WHERE id = ?1;", params![id])?;
+            Ok(())
+        })
     }
 
     pub fn rename_playlist(&self, id: &str, new_name: &str) -> Result<bool, PersistenceError> {
@@ -434,12 +458,13 @@ impl CineveilDb {
         if trimmed.is_empty() {
             return Ok(false);
         }
-        let conn = self.lock_conn();
-        let updated = conn.execute(
-            "UPDATE playlists SET display_name = ?1, last_updated = ?2 WHERE id = ?3;",
-            params![trimmed, now_unix_ms(), id],
-        )?;
-        Ok(updated > 0)
+        self.with_full_sync(|conn| {
+            let updated = conn.execute(
+                "UPDATE playlists SET display_name = ?1, last_updated = ?2 WHERE id = ?3;",
+                params![trimmed, now_unix_ms(), id],
+            )?;
+            Ok(updated > 0)
+        })
     }
 
     // ---- Recent Media Entries (capped at 100) --------------------------------------------------
@@ -1440,5 +1465,43 @@ mod tests {
                 .folder_paths,
             shared
         );
+    }
+
+    #[test]
+    fn durable_playlist_writes_restore_normal_sync_and_checkpoint_truncates_wal() {
+        let dir = tempdir().unwrap();
+        let db = CineveilDb::open_in_folder(dir.path()).unwrap();
+        let pl = PlaylistRecord {
+            id: "pl-durable".to_owned(),
+            display_name: "Favorites".to_owned(),
+            last_updated_unix_ms: 1000,
+            items: vec![MediaRecord::minimal(
+                r"D:\Cinema\Film.mkv",
+                MediaKind::Video,
+            )],
+        };
+        db.save_playlist(&pl).unwrap();
+        assert!(db.rename_playlist("pl-durable", "Night Cinema").unwrap());
+
+        // `synchronous` must be restored to NORMAL (1) after durable FULL (2) mutations.
+        let sync_mode: i64 = {
+            let conn = db.lock_conn();
+            conn.query_row("PRAGMA synchronous;", [], |r| r.get(0))
+                .unwrap()
+        };
+        assert_eq!(sync_mode, 1);
+
+        db.checkpoint().unwrap();
+        let wal_path = dir.path().join("cineveil.db-wal");
+        if wal_path.exists() {
+            assert_eq!(std::fs::metadata(&wal_path).unwrap().len(), 0);
+        }
+
+        // Reopen cleanly and verify durable playlist survived checkpoint.
+        drop(db);
+        let reopened = CineveilDb::open_in_folder(dir.path()).unwrap();
+        let loaded = reopened.load_playlist("pl-durable").unwrap().unwrap();
+        assert_eq!(loaded.display_name, "Night Cinema");
+        assert_eq!(loaded.items.len(), 1);
     }
 }

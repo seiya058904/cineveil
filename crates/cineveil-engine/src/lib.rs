@@ -175,34 +175,95 @@ pub enum EngineError {
 }
 
 /// Bounded mapping from libmpv `playlist_entry_id` to `SessionGeneration` so draining events
-/// from a superseded file are never mis-tagged with a newly opened session's generation.
-type EntryGenMap = Arc<Mutex<VecDeque<(i64, SessionGeneration)>>>;
-
-fn record_entry_generation(map: &EntryGenMap, entry_id: i64, gen_id: SessionGeneration) {
-    if entry_id <= 0 {
-        return;
-    }
-    let mut guard = map
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    if guard.len() >= 32 {
-        guard.pop_front();
-    }
-    guard.push_back((entry_id, gen_id));
+/// from a superseded or fast-failing file are never mis-tagged with a newly opened session.
+#[derive(Default)]
+struct EntryGenTracker {
+    entries: VecDeque<(i64, SessionGeneration)>,
+    max_known_entry_id: i64,
 }
 
-fn lookup_entry_generation(map: &EntryGenMap, entry_id: i64) -> Option<SessionGeneration> {
-    if entry_id <= 0 {
-        return None;
+impl EntryGenTracker {
+    fn new() -> Self {
+        Self {
+            entries: VecDeque::with_capacity(32),
+            max_known_entry_id: 0,
+        }
     }
-    let guard = map
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    guard
-        .iter()
-        .rev()
-        .find_map(|&(eid, g)| (eid == entry_id).then_some(g))
+
+    fn record(&mut self, entry_id: i64, gen_id: SessionGeneration) {
+        if entry_id <= 0 {
+            return;
+        }
+        if entry_id > self.max_known_entry_id {
+            self.max_known_entry_id = entry_id;
+        }
+        // Any earlier entry_id speculatively associated with `gen_id` (e.g. a delayed
+        // StartFile from a fast-failing superseded item arriving after `generation` bumped)
+        // cannot belong to `gen_id` once the real `entry_id` is recorded — fence it as stale.
+        for (eid, g) in &mut self.entries {
+            if *eid < entry_id && *g == gen_id {
+                *g = SessionGeneration(0);
+            }
+        }
+        if let Some(slot) = self
+            .entries
+            .iter_mut()
+            .rev()
+            .find(|(eid, _)| *eid == entry_id)
+        {
+            slot.1 = gen_id;
+            return;
+        }
+        if self.entries.len() >= 32 {
+            self.entries.pop_front();
+        }
+        self.entries.push_back((entry_id, gen_id));
+    }
+
+    fn lookup(&self, entry_id: i64) -> Option<SessionGeneration> {
+        if entry_id <= 0 {
+            return None;
+        }
+        self.entries
+            .iter()
+            .rev()
+            .find_map(|&(eid, g)| (eid == entry_id).then_some(g))
+    }
+
+    fn resolve_start(
+        &mut self,
+        entry_id: i64,
+        current_gen: SessionGeneration,
+    ) -> SessionGeneration {
+        if let Some(g) = self.lookup(entry_id) {
+            return g;
+        }
+        if entry_id > 0 && entry_id < self.max_known_entry_id {
+            return SessionGeneration(0);
+        }
+        if entry_id > 0 {
+            self.record(entry_id, current_gen);
+        }
+        current_gen
+    }
+
+    fn resolve_end(
+        &self,
+        entry_id: i64,
+        active_entry_id: i64,
+        active_gen: SessionGeneration,
+    ) -> SessionGeneration {
+        if let Some(g) = self.lookup(entry_id) {
+            return g;
+        }
+        if entry_id > 0 && entry_id == active_entry_id {
+            return active_gen;
+        }
+        SessionGeneration(0)
+    }
 }
+
+type EntryGenMap = Arc<Mutex<EntryGenTracker>>;
 
 #[derive(Clone)]
 struct StaticEngineInfo {
@@ -291,7 +352,7 @@ impl MpvEngine {
         let _ = ctx.observe_property_cstr(PROP_CHAPTER_LIST, c"chapter-list", MPV_FORMAT_STRING);
 
         let generation = Arc::new(AtomicU64::new(0));
-        let entry_generations: EntryGenMap = Arc::new(Mutex::new(VecDeque::with_capacity(32)));
+        let entry_generations: EntryGenMap = Arc::new(Mutex::new(EntryGenTracker::new()));
         let running = Arc::new(AtomicBool::new(true));
 
         let pump_ctx = Arc::clone(&ctx);
@@ -419,8 +480,15 @@ impl MpvEngine {
                 }
                 RawEvent::StartFile { entry_id } => {
                     active_entry_id = entry_id;
-                    active_gen = lookup_entry_generation(&entry_generations, entry_id)
-                        .unwrap_or_else(|| SessionGeneration(generation.load(Ordering::Acquire)));
+                    active_gen = {
+                        let mut tracker = entry_generations
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner);
+                        tracker.resolve_start(
+                            entry_id,
+                            SessionGeneration(generation.load(Ordering::Acquire)),
+                        )
+                    };
                     last_duration_ms = -1;
                     last_pos_ms = -1;
                     last_tracks_json.clear();
@@ -488,8 +556,15 @@ impl MpvEngine {
                     error_code,
                     error_message,
                 } => {
-                    let end_gen =
-                        lookup_entry_generation(&entry_generations, entry_id).unwrap_or(active_gen);
+                    let end_gen = {
+                        let tracker = entry_generations
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner);
+                        tracker.resolve_end(entry_id, active_entry_id, active_gen)
+                    };
+                    if entry_id == active_entry_id {
+                        active_entry_id = -1;
+                    }
                     debug!(
                         reason,
                         error_code,
@@ -668,7 +743,11 @@ impl MpvEngine {
         self.ctx.set_property_bool_cstr(c"pause", start_paused)?;
         self.ctx.command(&["loadfile", location, "replace"])?;
         if let Ok(entry_id) = self.ctx.get_property_i64_cstr(c"playlist/0/id") {
-            record_entry_generation(&self.entry_generations, entry_id, session_gen);
+            let mut tracker = self
+                .entry_generations
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            tracker.record(entry_id, session_gen);
         }
         Ok(session_gen)
     }
@@ -1135,10 +1214,93 @@ impl PlaybackBackend for MpvEngine {
 impl Drop for MpvEngine {
     fn drop(&mut self) {
         self.running.store(false, Ordering::Release);
-        let _ = self.ctx.command(&["quit"]);
+        // Use non-blocking `command_async` so shutdown never stalls behind a slow demuxer
+        // before waking the `wait_event(-1.0)` event thread.
+        let _ = self.ctx.command_async(0, &["quit"]);
         self.ctx.wakeup();
         if let Some(handle) = self.event_thread.take() {
             let _ = handle.join();
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{EntryGenTracker, SessionGeneration};
+
+    #[test]
+    fn entry_gen_tracker_handles_normal_and_early_start_file() {
+        let mut t = EntryGenTracker::new();
+        // Normal: open() records entry 1 -> StartFile(1) -> EndFile(1)
+        t.record(1, SessionGeneration(1));
+        assert_eq!(
+            t.resolve_start(1, SessionGeneration(1)),
+            SessionGeneration(1)
+        );
+        assert_eq!(
+            t.resolve_end(1, 1, SessionGeneration(1)),
+            SessionGeneration(1)
+        );
+
+        // Early StartFile(2) arrives before open() calls record(2, gen=2)
+        assert_eq!(
+            t.resolve_start(2, SessionGeneration(2)),
+            SessionGeneration(2)
+        );
+        t.record(2, SessionGeneration(2));
+        assert_eq!(
+            t.resolve_end(2, 2, SessionGeneration(2)),
+            SessionGeneration(2)
+        );
+    }
+
+    #[test]
+    fn entry_gen_tracker_fences_fast_failing_unrecorded_superseded_entry() {
+        let mut t = EntryGenTracker::new();
+        // Entry 1 failed before `playlist/0/id` could be read; Entry 2 was recorded at gen 2.
+        t.record(2, SessionGeneration(2));
+
+        // Delayed StartFile(1) and EndFile(1) MUST resolve to stale SessionGeneration(0),
+        // never poisoning active SessionGeneration(2).
+        assert_eq!(
+            t.resolve_start(1, SessionGeneration(2)),
+            SessionGeneration(0)
+        );
+        assert_eq!(
+            t.resolve_end(1, 2, SessionGeneration(2)),
+            SessionGeneration(0)
+        );
+    }
+
+    #[test]
+    fn entry_gen_tracker_invalidates_speculative_start_file_when_newer_entry_recorded() {
+        let mut t = EntryGenTracker::new();
+        // Entry 1 missed record(); open(B) bumped generation to 2, and delayed StartFile(1)
+        // raced ahead of record(2, gen=2), speculatively associating entry 1 with gen 2.
+        assert_eq!(
+            t.resolve_start(1, SessionGeneration(2)),
+            SessionGeneration(2)
+        );
+
+        // open(B) now records entry 2 -> entry 1 must be fenced back to stale gen 0.
+        t.record(2, SessionGeneration(2));
+        assert_eq!(
+            t.resolve_end(1, 1, SessionGeneration(2)),
+            SessionGeneration(0)
+        );
+        assert_eq!(
+            t.resolve_start(2, SessionGeneration(2)),
+            SessionGeneration(2)
+        );
+    }
+
+    #[test]
+    fn entry_gen_tracker_fences_orphan_end_file_mismatch() {
+        let t = EntryGenTracker::new();
+        // Unrecorded entry 5 ending while active_entry_id is 6 -> must be fenced as stale.
+        assert_eq!(
+            t.resolve_end(5, 6, SessionGeneration(3)),
+            SessionGeneration(0)
+        );
     }
 }

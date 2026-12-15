@@ -18,7 +18,6 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use cineveil_core::PlaybackState;
 use cineveil_core::controller::{AppNotification, BackendEvent, PlayerController};
 use cineveil_core::controls::HoldKeyOutcome;
 use cineveil_core::library::{discover_neighboring_media, scan_folders};
@@ -32,6 +31,7 @@ use cineveil_core::persistence::{
 use cineveil_core::queue::QueueOrigin;
 use cineveil_core::settings::AppSettings;
 use cineveil_core::thumbnails::{ThumbnailCache, cache_key_for_location};
+use cineveil_core::{PlaybackState, SessionGeneration};
 use cineveil_engine::{EngineConfig, EngineEvent, MpvEngine, VideoTelemetry};
 use cineveil_platform::{
     DisplayKeepAwake, NativeSystemEvent, are_user_file_associations_registered,
@@ -534,12 +534,13 @@ fn main() {
     let mut overlay_hidden_for_playback = false;
     let mut pending_overlay_hide_at_ms: Option<u64> = None;
     let mut pending_video_click_at_ms: Option<u64> = None;
-    let mut pending_thumb_capture: Option<(String, u64)> = None;
+    let mut pending_thumb_capture: Option<(SessionGeneration, String, u64)> = None;
     let mut next_async_cmd_id: u64 = 1;
-    let mut inflight_thumb_cmd: Option<(u64, String, PathBuf)> = None;
+    let mut inflight_thumb_cmd: Option<(u64, SessionGeneration, String, PathBuf)> = None;
     let mut last_main_mouse_pos: Option<(i16, i16)> = None;
     let mut pending_dropped_paths: Vec<PathBuf> = Vec::new();
     let mut modifiers = ModifiersState::empty();
+    let mut native_space_down = false;
     let mut last_telemetry = VideoTelemetry::default();
     let mut did_pause_at = false;
     let mut did_open_modal = false;
@@ -675,11 +676,12 @@ fn main() {
                 }
 
                 // Deferred asynchronous thumbnail capture (~900ms past VideoReconfig, off startup path).
-                if let Some((_, trigger_at)) = pending_thumb_capture
+                if let Some((_, _, trigger_at)) = pending_thumb_capture
                     && now >= trigger_at
                 {
-                    let (loc, _) = pending_thumb_capture.take().unwrap();
-                    if controller.current_location() == loc
+                    let (thumb_gen, loc, _) = pending_thumb_capture.take().unwrap();
+                    if thumb_gen == controller.backend().current_generation()
+                        && controller.current_location() == loc
                         && matches!(
                             controller.state(),
                             PlaybackState::Playing | PlaybackState::Paused
@@ -696,7 +698,7 @@ fn main() {
                             .screenshot_to_file_async(req_id, &stage, false)
                             .is_ok()
                         {
-                            inflight_thumb_cmd = Some((req_id, loc, stage));
+                            inflight_thumb_cmd = Some((req_id, thumb_gen, loc, stage));
                         }
                     }
                 }
@@ -859,7 +861,13 @@ fn main() {
                         overlay_hidden_for_playback
                     );
                     println!("CINEVEIL_DIAG engine_reconfig_ms={eng_reconfig_ms:.2}");
+                    if let Some((_, _, _, stage)) = inflight_thumb_cmd.take() {
+                        let _ = std::fs::remove_file(&stage);
+                    }
                     controller.flush_progress_to_disk();
+                    if let Some(db) = controller.db() {
+                        let _ = db.checkpoint();
+                    }
                     let _ = controller.settings().save_atomic(&settings_path);
                     *control_flow = ControlFlow::Exit;
                 }
@@ -891,7 +899,7 @@ fn main() {
                     if let Some(boost_at) = controller.controls().hold_boost_deadline_ms() {
                         consider(boost_at);
                     }
-                    if let Some((_, thumb_at)) = pending_thumb_capture {
+                    if let Some((_, _, thumb_at)) = pending_thumb_capture {
                         consider(thumb_at);
                     }
 
@@ -937,7 +945,13 @@ fn main() {
             } => match event {
                 WindowEvent::CloseRequested => {
                     scan_cancel.store(true, Ordering::Release);
+                    if let Some((_, _, _, stage)) = inflight_thumb_cmd.take() {
+                        let _ = std::fs::remove_file(&stage);
+                    }
                     controller.flush_progress_to_disk();
+                    if let Some(db) = controller.db() {
+                        let _ = db.checkpoint();
+                    }
                     let _ = controller.settings().save_atomic(&settings_path);
                     *control_flow = ControlFlow::Exit;
                 }
@@ -956,6 +970,8 @@ fn main() {
                     }
                 }
                 WindowEvent::Focused(false) if window_id == main_window.id() => {
+                    modifiers = ModifiersState::empty();
+                    native_space_down = false;
                     let now = app_now_ms(boot);
                     let cancel_out = controller.controls_mut().cancel_hold_space();
                     if matches!(cancel_out, HoldKeyOutcome::RestoreSpeed(_))
@@ -977,6 +993,7 @@ fn main() {
                     handle_main_window_key(
                         &key_ev,
                         modifiers,
+                        &mut native_space_down,
                         now,
                         &main_window,
                         main_hwnd,
@@ -1209,6 +1226,9 @@ fn main() {
                         info!("Windows sleep/suspend detected; pausing playback and flushing progress");
                         let _ = controller.pause(now);
                         controller.flush_progress_to_disk();
+                        if let Some(db) = controller.db() {
+                            let _ = db.checkpoint();
+                        }
                         let _ = controller.settings().save_atomic(&settings_path);
                     }
                     NativeSystemEvent::DisplayChanged => {
@@ -1233,30 +1253,49 @@ fn main() {
                 if let EngineEvent::CommandReply { request_id, ok } = ev {
                     if inflight_thumb_cmd
                         .as_ref()
-                        .is_some_and(|(id, _, _)| *id == request_id)
-                        && let Some((_, loc, stage)) = inflight_thumb_cmd.take()
+                        .is_some_and(|(id, _, _, _)| *id == request_id)
+                        && let Some((_, thumb_gen, loc, stage)) = inflight_thumb_cmd.take()
                     {
-                        if ok {
+                        let still_same_session = ok
+                            && thumb_gen == controller.backend().current_generation()
+                            && controller.current_location() == loc;
+                        if still_same_session {
                             let cache = Arc::clone(&thumb_cache);
                             let tx = proxy.clone();
-                            std::thread::Builder::new()
+                            let spawn_stage = stage.clone();
+                            if std::thread::Builder::new()
                                 .name("cineveil-thumb-scale".to_owned())
                                 .spawn(move || {
                                     // Downscale to max 480px width (quality 82) off the UI thread
                                     // so 4K thumbnails take ~15-25 KB on disk and ~0.5 MB RGBA in WebView2.
-                                    let _ = downscale_image_to_jpeg(&stage, &stage, 480, 82);
+                                    let _ = downscale_image_to_jpeg(
+                                        &spawn_stage,
+                                        &spawn_stage,
+                                        480,
+                                        82,
+                                    );
                                     if cache.commit_staged(&loc).is_ok() {
                                         let _ = tx.send_event(AppEvent::ThumbnailReady);
+                                    } else {
+                                        let _ = std::fs::remove_file(&spawn_stage);
                                     }
                                 })
-                                .ok();
+                                .is_err()
+                            {
+                                let _ = std::fs::remove_file(&stage);
+                            }
                         } else {
                             let _ = std::fs::remove_file(&stage);
                         }
                     }
                     return;
                 }
-                if let EngineEvent::VideoReconfig { ref telemetry, .. } = ev {
+                if let EngineEvent::VideoReconfig {
+                    generation,
+                    ref telemetry,
+                } = ev
+                    && generation == controller.backend().current_generation()
+                {
                     last_telemetry = (**telemetry).clone();
                     if last_telemetry.width > 0 {
                         if first_frame_ms.is_none() {
@@ -1267,13 +1306,13 @@ fn main() {
                             && thumb_cache.existing_key(loc).is_none()
                             && pending_thumb_capture
                                 .as_ref()
-                                .is_none_or(|(p, _)| p != loc)
+                                .is_none_or(|(g, p, _)| *g != generation || p != loc)
                             && inflight_thumb_cmd
                                 .as_ref()
-                                .is_none_or(|(_, p, _)| p != loc)
+                                .is_none_or(|(_, g, p, _)| *g != generation || p != loc)
                         {
                             pending_thumb_capture =
-                                Some((loc.to_owned(), now.saturating_add(900)));
+                                Some((generation, loc.to_owned(), now.saturating_add(900)));
                         }
                     }
                     if ui_ready && !overlay_hidden_for_playback {
@@ -2275,6 +2314,7 @@ fn apply_window_resize_preset(
 fn handle_main_window_key<F1>(
     key_ev: &tao::event::KeyEvent,
     mods: ModifiersState,
+    native_space_down: &mut bool,
     now: u64,
     main_window: &Window,
     main_hwnd: isize,
@@ -2310,25 +2350,33 @@ fn handle_main_window_key<F1>(
     };
 
     if key_ev.state == ElementState::Released {
-        if *view_mode_player && key_ev.physical_key == KeyCode::Space {
-            let outcome = controller.controls_mut().on_play_pause_key_up();
-            match outcome {
-                HoldKeyOutcome::RestoreSpeed(_) => {
-                    if controller.apply_hold_outcome(outcome, now).is_ok() {
-                        send_to_ui(webview, &RustToUi::HideOsd);
+        if key_ev.physical_key == KeyCode::Space && *native_space_down {
+            *native_space_down = false;
+            if *view_mode_player {
+                let outcome = controller.controls_mut().on_play_pause_key_up();
+                match outcome {
+                    HoldKeyOutcome::RestoreSpeed(_) => {
+                        if controller.apply_hold_outcome(outcome, now).is_ok() {
+                            send_to_ui(webview, &RustToUi::HideOsd);
+                            push_state(webview, controller, false, false);
+                        }
+                    }
+                    HoldKeyOutcome::TogglePlayPause => {
+                        let _ = controller.toggle_play_pause(now);
+                        if controller.state() != PlaybackState::Playing {
+                            wake_overlay(overlay_hidden, pending_overlay_hide_at_ms, controller);
+                        }
                         push_state(webview, controller, false, false);
                     }
+                    _ => {}
                 }
-                HoldKeyOutcome::TogglePlayPause => {
-                    let _ = controller.toggle_play_pause(now);
-                    if controller.state() != PlaybackState::Playing {
-                        wake_overlay(overlay_hidden, pending_overlay_hide_at_ms, controller);
-                    }
-                    push_state(webview, controller, false, false);
-                }
-                _ => {}
             }
         }
+        return;
+    }
+
+    // Never hijack OS shortcuts such as Windows 11 Snap (Win+Left/Right/Up/Down).
+    if mods.super_key() {
         return;
     }
 
@@ -2495,6 +2543,7 @@ fn handle_main_window_key<F1>(
     // Space press-and-hold (2x/4x speed boost on >=500ms hold; short tap toggles play/pause on release)
     if key_ev.physical_key == KeyCode::Space && !ctrl && !alt && !shift {
         if !key_ev.repeat {
+            *native_space_down = true;
             let cur_speed = controller.speed();
             controller
                 .controls_mut()
