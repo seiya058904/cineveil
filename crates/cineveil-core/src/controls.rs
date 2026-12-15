@@ -192,6 +192,17 @@ impl ControlsState {
         HoldKeyOutcome::None
     }
 
+    /// Return the monotonic deadline (ms) when a currently held Space press crosses
+    /// the 500ms boost threshold, so an event loop can wake exactly on time.
+    #[must_use]
+    pub fn hold_boost_deadline_ms(&self) -> Option<u64> {
+        if self.hold_boost_active {
+            return None;
+        }
+        self.hold_started_ms
+            .map(|started| started.saturating_add(Self::HOLD_SPEED_DELAY_MS))
+    }
+
     /// Complete Space key gesture: short press toggles play/pause; held press restores speed.
     pub fn on_play_pause_key_up(&mut self) -> HoldKeyOutcome {
         self.hold_started_ms = None;
@@ -200,6 +211,18 @@ impl ControlsState {
             HoldKeyOutcome::RestoreSpeed(self.rate_before_hold)
         } else {
             HoldKeyOutcome::TogglePlayPause
+        }
+    }
+
+    /// Cancel an in-progress Space hold (e.g., window lost focus) without toggling play/pause;
+    /// restores original speed if boost was already active.
+    pub fn cancel_hold_space(&mut self) -> HoldKeyOutcome {
+        self.hold_started_ms = None;
+        if self.hold_boost_active {
+            self.hold_boost_active = false;
+            HoldKeyOutcome::RestoreSpeed(self.rate_before_hold)
+        } else {
+            HoldKeyOutcome::None
         }
     }
 
@@ -316,6 +339,21 @@ mod tests {
             HoldKeyOutcome::ApplyTemporarySpeed(4.0)
         );
         assert_eq!(st.on_play_pause_key_up(), HoldKeyOutcome::RestoreSpeed(2.0));
+
+        // Focus loss mid-hold (before 500ms) cancels without toggling play/pause
+        st.on_play_pause_key_down(3_000, 1.0);
+        assert_eq!(st.hold_boost_deadline_ms(), Some(3_500));
+        assert_eq!(st.cancel_hold_space(), HoldKeyOutcome::None);
+        assert_eq!(st.hold_boost_deadline_ms(), None);
+
+        // Focus loss during active 2x boost restores pre-boost speed cleanly
+        st.on_play_pause_key_down(4_000, 1.25);
+        assert_eq!(
+            st.poll_hold_boost(4_500, 1.25),
+            HoldKeyOutcome::ApplyTemporarySpeed(2.0)
+        );
+        assert_eq!(st.hold_boost_deadline_ms(), None);
+        assert_eq!(st.cancel_hold_space(), HoldKeyOutcome::RestoreSpeed(1.25));
     }
 
     #[test]

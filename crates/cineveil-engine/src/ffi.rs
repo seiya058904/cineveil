@@ -26,6 +26,7 @@ pub const MPV_FORMAT_DOUBLE: c_int = 5;
 pub const MPV_EVENT_NONE: c_int = 0;
 pub const MPV_EVENT_SHUTDOWN: c_int = 1;
 pub const MPV_EVENT_LOG_MESSAGE: c_int = 2;
+pub const MPV_EVENT_COMMAND_REPLY: c_int = 5;
 pub const MPV_EVENT_START_FILE: c_int = 6;
 pub const MPV_EVENT_END_FILE: c_int = 7;
 pub const MPV_EVENT_FILE_LOADED: c_int = 8;
@@ -609,6 +610,10 @@ impl MpvContext {
         match ev.event_id {
             MPV_EVENT_NONE => RawEvent::None,
             MPV_EVENT_SHUTDOWN => RawEvent::Shutdown,
+            MPV_EVENT_COMMAND_REPLY => RawEvent::CommandReply {
+                userdata: ev.reply_userdata,
+                error: ev.error,
+            },
             MPV_EVENT_START_FILE => {
                 let entry_id = if ev.data.is_null() {
                     0
@@ -752,6 +757,10 @@ pub enum PropertyValue {
 pub enum RawEvent {
     None,
     Shutdown,
+    CommandReply {
+        userdata: u64,
+        error: i32,
+    },
     StartFile {
         entry_id: i64,
     },

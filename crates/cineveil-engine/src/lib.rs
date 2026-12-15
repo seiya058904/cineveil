@@ -151,6 +151,10 @@ pub enum EngineEvent {
         level: String,
         text: String,
     },
+    CommandReply {
+        request_id: u64,
+        ok: bool,
+    },
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -405,6 +409,14 @@ impl MpvEngine {
             match ev {
                 RawEvent::None => {}
                 RawEvent::Shutdown => break,
+                RawEvent::CommandReply { userdata, error } => {
+                    if userdata != 0 {
+                        on_event(EngineEvent::CommandReply {
+                            request_id: userdata,
+                            ok: error >= 0,
+                        });
+                    }
+                }
                 RawEvent::StartFile { entry_id } => {
                     active_entry_id = entry_id;
                     active_gen = lookup_entry_generation(&entry_generations, entry_id)
@@ -806,6 +818,25 @@ impl MpvEngine {
         Ok(())
     }
 
+    /// Fire-and-forget asynchronous screenshot (`MPV_EVENT_COMMAND_REPLY` arrives as
+    /// `EngineEvent::CommandReply { request_id, ok }` when `request_id != 0`).
+    pub fn screenshot_to_file_async(
+        &self,
+        request_id: u64,
+        output_path: &Path,
+        include_subtitles: bool,
+    ) -> Result<(), EngineError> {
+        let path_str = output_path.to_string_lossy();
+        let flags = if include_subtitles {
+            "subtitles"
+        } else {
+            "video"
+        };
+        self.ctx
+            .command_async(request_id, &["screenshot-to-file", &path_str, flags])?;
+        Ok(())
+    }
+
     pub fn query_tracks(&self) -> Result<Vec<MediaTrack>, EngineError> {
         Self::query_tracks_inner(&self.ctx).map_err(EngineError::Ffi)
     }
@@ -1034,7 +1065,7 @@ impl EngineEvent {
                 generation,
                 message,
             }),
-            Self::VideoReconfig { .. } | Self::EngineLog { .. } => None,
+            Self::VideoReconfig { .. } | Self::EngineLog { .. } | Self::CommandReply { .. } => None,
         }
     }
 }

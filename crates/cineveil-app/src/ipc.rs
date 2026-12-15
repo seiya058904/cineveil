@@ -163,6 +163,7 @@ pub enum RustToUi {
         thumbs: HashMap<String, String>,
         initial_mode: String,
         associations_registered: bool,
+        home_loaded: bool,
     },
     SettingsSynced {
         settings: Box<AppSettings>,
@@ -176,6 +177,15 @@ pub enum RustToUi {
         #[serde(skip_serializing_if = "Option::is_none")]
         queue: Option<Vec<QueueItem>>,
         switch_to_player: bool,
+    },
+    /// Lightweight playback position/buffering tick (~8 Hz while HUD is visible).
+    Tick {
+        position_ms: i64,
+        duration_ms: i64,
+        seeking: bool,
+        buffering: bool,
+        buffering_percent: i64,
+        current_chapter_index: Option<usize>,
     },
     Telemetry {
         telemetry: Box<VideoTelemetry>,
@@ -196,6 +206,15 @@ pub enum RustToUi {
     },
     Osd {
         text: String,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        persistent: Option<bool>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        boost: Option<bool>,
+    },
+    HideOsd,
+    OpenVideoContextMenu {
+        x: f64,
+        y: f64,
     },
     Notification {
         notification: AppNotification,

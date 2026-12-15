@@ -2823,10 +2823,9 @@
       }
     });
 
-    el("videoHitArea").addEventListener("contextmenu", (e) => {
-      e.preventDefault();
+    function openVideoContextMenuAt(x, y) {
       const playing = state.snapshot && state.snapshot.state === "playing";
-      UI.ContextMenu.open(e.clientX, e.clientY, [
+      UI.ContextMenu.open(x, y, [
         {
           icon: playing ? "pause" : "play",
           label: playing ? "Pause" : "Play",
@@ -2882,6 +2881,12 @@
           onSelect: () => openSettingsModal(),
         },
       ]);
+    }
+    window.__cineveilOpenVideoContextMenuAt = openVideoContextMenuAt;
+
+    el("videoHitArea").addEventListener("contextmenu", (e) => {
+      e.preventDefault();
+      openVideoContextMenuAt(e.clientX, e.clientY);
     });
 
     el("videoHitArea").addEventListener(
@@ -3007,15 +3012,17 @@
       case "bootstrap":
         state.settings = msg.settings;
         state.associationsRegistered = Boolean(msg.associations_registered);
-        state.recent = msg.recent || [];
-        state.library = msg.library || [];
-        state.playlists = msg.playlists || [];
-        state.thumbs = msg.thumbs || {};
+        if (msg.home_loaded !== false) {
+          state.recent = msg.recent || [];
+          state.library = msg.library || [];
+          state.playlists = msg.playlists || [];
+          state.thumbs = msg.thumbs || {};
+        }
         state.snapshot = msg.snapshot;
         state.queue = msg.queue || [];
         applyVisualSettings(state.settings);
         if (msg.initial_mode) setMode(msg.initial_mode);
-        renderHome();
+        if (state.mode === "home") renderHome();
         renderPlaybackTick();
         break;
       case "settings_synced":
@@ -3037,6 +3044,17 @@
         }
         renderPlaybackTick();
         break;
+      case "tick":
+        if (state.snapshot) {
+          state.snapshot.position_ms = msg.position_ms;
+          state.snapshot.duration_ms = msg.duration_ms;
+          state.snapshot.seeking = msg.seeking;
+          state.snapshot.buffering = msg.buffering;
+          state.snapshot.buffering_percent = msg.buffering_percent;
+          state.snapshot.current_chapter_index = msg.current_chapter_index;
+          renderPlaybackTick();
+        }
+        break;
       case "telemetry":
         state.telemetry = msg.telemetry;
         renderPlaybackTick();
@@ -3047,7 +3065,7 @@
         if (msg.library) state.library = msg.library;
         if (msg.playlists) state.playlists = msg.playlists;
         if (msg.thumbs) state.thumbs = msg.thumbs;
-        renderHome();
+        if (state.mode === "home") renderHome();
         break;
       case "window_state":
         state.isFullscreen = Boolean(msg.fullscreen);
@@ -3055,7 +3073,18 @@
         renderPlaybackTick();
         break;
       case "osd":
-        showOsd(msg.text || "");
+        showOsd(msg.text || "", {
+          persistent: Boolean(msg.persistent),
+          boost: Boolean(msg.boost),
+        });
+        break;
+      case "hide_osd":
+        hideOsd();
+        break;
+      case "open_video_context_menu":
+        if (state.mode === "player" && window.__cineveilOpenVideoContextMenuAt) {
+          window.__cineveilOpenVideoContextMenuAt(msg.x || 0, msg.y || 0);
+        }
         break;
       case "notification":
         if (msg.notification.kind === "resume_available") {
@@ -3089,7 +3118,12 @@
         else if (msg.modal === "settings:system") openSettingsModal("system");
         else if (msg.modal === "url") openUrlModal();
         else if (msg.modal === "shortcuts") openShortcutsModal();
-        else if (msg.modal === "queue") setQueueOpen(true);
+        else if (msg.modal === "shortcuts_toggle") {
+          if (state.modalKind === "shortcuts") closeModal();
+          else openShortcutsModal();
+        } else if (msg.modal === "queue") setQueueOpen(true);
+        else if (msg.modal === "queue_toggle") setQueueOpen(!state.queueOpen);
+        else if (msg.modal === "home") setMode("home");
         break;
     }
   };
