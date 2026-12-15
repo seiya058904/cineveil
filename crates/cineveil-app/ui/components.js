@@ -196,8 +196,10 @@
 
     return {
       activate(container, prevEl) {
+        if (activeContainer !== container) {
+          returnTarget = prevEl || document.activeElement;
+        }
         activeContainer = container;
-        returnTarget = prevEl || document.activeElement;
       },
       deactivate() {
         const prev = returnTarget;
@@ -606,8 +608,10 @@
       }
     }
 
+    let cachedTrackRect = null;
+
     function valueFromClientX(clientX) {
-      const rect = track.getBoundingClientRect();
+      const rect = cachedTrackRect || track.getBoundingClientRect();
       if (rect.width <= 0) return val;
       const ratio = Math.min(1, Math.max(0, (clientX - rect.left) / rect.width));
       const raw = min + ratio * (max - min);
@@ -628,6 +632,7 @@
       wrap.focus({ preventScroll: true });
       wrap.setPointerCapture(e.pointerId);
       dragging = true;
+      cachedTrackRect = track.getBoundingClientRect();
       wrap.classList.add("dragging");
       applyValue(valueFromClientX(e.clientX), true);
     });
@@ -640,6 +645,7 @@
     const endDrag = (e) => {
       if (!dragging) return;
       dragging = false;
+      cachedTrackRect = null;
       wrap.classList.remove("dragging");
       if (wrap.hasPointerCapture(e.pointerId)) wrap.releasePointerCapture(e.pointerId);
       if (typeof cfg.onChange === "function") cfg.onChange(val);
@@ -676,6 +682,9 @@
     syncVisual();
     return {
       el: wrap,
+      isDragging() {
+        return dragging;
+      },
       setRange(newMin, newMax) {
         min = newMin;
         max = newMax;
@@ -806,15 +815,19 @@
       const curIdx = rows.indexOf(document.activeElement);
       if (e.key === "ArrowDown") {
         e.preventDefault();
+        e.stopPropagation();
         rows[(curIdx + 1) % rows.length].focus();
       } else if (e.key === "ArrowUp") {
         e.preventDefault();
+        e.stopPropagation();
         rows[(curIdx - 1 + rows.length) % rows.length].focus();
       } else if (e.key === "Home") {
         e.preventDefault();
+        e.stopPropagation();
         rows[0].focus();
       } else if (e.key === "End") {
         e.preventDefault();
+        e.stopPropagation();
         rows[rows.length - 1].focus();
       }
     });
@@ -927,10 +940,20 @@
       const idx = rows.indexOf(document.activeElement);
       if (e.key === "ArrowDown") {
         e.preventDefault();
+        e.stopPropagation();
         rows[(idx + 1) % rows.length].focus();
       } else if (e.key === "ArrowUp") {
         e.preventDefault();
+        e.stopPropagation();
         rows[(idx - 1 + rows.length) % rows.length].focus();
+      } else if (e.key === "Home") {
+        e.preventDefault();
+        e.stopPropagation();
+        rows[0].focus();
+      } else if (e.key === "End") {
+        e.preventDefault();
+        e.stopPropagation();
+        rows[rows.length - 1].focus();
       }
     });
 

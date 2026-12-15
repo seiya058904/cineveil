@@ -76,12 +76,17 @@
     preDragPosMs: 0,
     scrubRatio: 0,
     lastLiveSeekAt: 0,
+    lastSentSeekMs: null,
     osdTimer: null,
     spaceHeldDownAt: null,
     spaceHoldTimer: null,
     spaceBoostActive: false,
     speedBeforeHold: 1.0,
     searchQuery: "",
+    homeDirty: false,
+    lastPopMuteKey: "",
+    settingsModalHooks: null,
+    pendingSettingsReset: false,
     // Structural render caches (zero DOM thrashing during playback/scrub!)
     sigChapters: "",
     sigSubTracks: "",
@@ -245,7 +250,7 @@
     post({ type: "set_hud_blocked", blocked });
   }
 
-  function setMode(mode) {
+  function setMode(mode, silent) {
     state.mode = mode;
     el("app").setAttribute("data-mode", mode);
     UI.PopoverManager.close(false);
@@ -255,12 +260,16 @@
       el("homeShell").classList.remove("is-hidden");
       el("playerStage").classList.add("hidden");
       setQueueOpen(false);
-      post({ type: "set_pointer_over_controls", over: false });
+      if (!silent) post({ type: "set_pointer_over_controls", over: false });
+      if (state.homeDirty) {
+        state.homeDirty = false;
+        renderHome();
+      }
     } else {
       el("homeShell").classList.add("is-hidden");
       el("playerStage").classList.remove("hidden");
     }
-    post({ type: "set_view_mode", mode });
+    if (!silent) post({ type: "set_view_mode", mode });
     renderMiniBar();
     syncOverlayBlocker();
   }
@@ -269,6 +278,7 @@
     state.queueOpen = Boolean(open);
     el("queueDrawer").classList.toggle("is-closed", !state.queueOpen);
     el("playerStage").classList.toggle("queue-open", state.queueOpen);
+    el("app").setAttribute("data-queue-open", state.queueOpen ? "true" : "false");
     el("btnQueue").classList.toggle("active-soft", state.queueOpen);
     el("btnQueue").setAttribute("aria-expanded", state.queueOpen ? "true" : "false");
     if (state.queueOpen) {
@@ -280,26 +290,33 @@
   function closeModal() {
     UI.closeAnySelect(false);
     state.modalKind = null;
+    state.settingsModalHooks = null;
     el("app").setAttribute("data-modal-open", "false");
     el("modalBackdrop").classList.add("is-closed");
-    el("modalCard").classList.remove("wide");
-    el("modalCard").textContent = "";
     UI.FocusTrap.deactivate();
     syncOverlayBlocker();
   }
 
   function openModal(kind, opts, buildFn) {
-    const returnEl = document.activeElement;
+    const isRefresh = state.modalKind === kind;
+    const prevBody = isRefresh ? el("modalCard").querySelector(".modal-body") : null;
+    const prevScroll = prevBody ? prevBody.scrollTop : 0;
+    const returnEl = isRefresh ? null : document.activeElement;
     UI.PopoverManager.close(false);
     UI.ContextMenu.close();
     UI.closeAnySelect(false);
     UI.TooltipManager.hide();
     state.modalKind = kind;
+    if (kind !== "settings") state.settingsModalHooks = null;
     el("app").setAttribute("data-modal-open", "true");
     const card = el("modalCard");
     card.classList.toggle("wide", Boolean(opts && opts.wide));
     card.textContent = "";
     buildFn(card);
+    if (isRefresh && prevScroll > 0) {
+      const nextBody = card.querySelector(".modal-body");
+      if (nextBody) nextBody.scrollTop = prevScroll;
+    }
     el("modalBackdrop").classList.remove("is-closed");
     UI.FocusTrap.activate(card, returnEl);
     syncOverlayBlocker();
@@ -349,6 +366,11 @@
     const mute = Boolean(muted || vol <= 0);
     const low = !mute && vol < 50;
     const high = !mute && vol >= 50;
+    const iconName = mute ? "volumeMute" : low ? "volumeLow" : "volumeHigh";
+    const key = `${iconName}|${Boolean(muted)}`;
+    if (key === state.lastPopMuteKey) return;
+    state.lastPopMuteKey = key;
+
     el("iconVolHigh").classList.toggle("hidden", !high);
     el("iconVolLow").classList.toggle("hidden", !low);
     el("iconVolMute").classList.toggle("hidden", !mute);
@@ -356,8 +378,56 @@
     const popMute = el("btnPopMute");
     popMute.classList.toggle("muted", Boolean(muted));
     popMute.textContent = "";
-    popMute.appendChild(UI.svgIcon(mute ? "volumeMute" : low ? "volumeLow" : "volumeHigh"));
+    popMute.appendChild(UI.svgIcon(iconName));
     popMute.setAttribute("aria-label", muted ? "Unmute" : "Mute");
+  }
+
+  function renderScrubberVisual(pos, dur, isLive, seeking) {
+    const pct = dur > 0 ? Math.min(100, Math.max(0, (pos / dur) * 100)) : 0;
+    const pctStr = `${pct.toFixed(3)}%`;
+    el("timeElapsed").textContent = fmtTime(pos);
+    el("liveStreamBadge").classList.toggle("hidden", !isLive);
+    el("timeRemaining").classList.toggle("hidden", isLive);
+    el("timeRemaining").textContent = state.showRemaining
+      ? `-${fmtTime(Math.max(0, dur - pos))}`
+      : fmtTime(dur);
+
+    const wrap = el("scrubberWrap");
+    wrap.classList.toggle("non-seekable", dur <= 0 || isLive);
+    wrap.classList.toggle("seeking", Boolean(seeking) && !state.draggingScrub);
+    el("scrubberFill").style.width = pctStr;
+    el("scrubberThumb").style.left = pctStr;
+    wrap.setAttribute("aria-valuenow", String(Math.round(pct)));
+    wrap.setAttribute("aria-valuetext", `${fmtTime(pos)} of ${fmtTime(dur)}`);
+  }
+
+  // Ultra-lightweight hot path for ~8 Hz `RustToUi::Tick` updates (zero full-HUD churn)
+  function renderTickOnly() {
+    const s = state.snapshot;
+    if (!s) return;
+    const dur = Math.max(0, s.duration_ms || 0);
+    const isLive = dur === 0 && !s.seekable && (s.state === "playing" || s.state === "buffering");
+    const pos = state.draggingScrub ? Math.round(state.scrubRatio * dur) : Math.max(0, s.position_ms || 0);
+    renderScrubberVisual(pos, dur, isLive, s.seeking);
+
+    el("bufferingPill").classList.toggle("hidden", !s.buffering);
+    if (s.buffering) {
+      el("bufferingText").textContent = `Buffering ${s.buffering_percent}%`;
+    }
+
+    const curChap =
+      s.current_chapter_index !== null &&
+      s.current_chapter_index !== undefined &&
+      Array.isArray(s.chapters) &&
+      s.chapters[s.current_chapter_index]
+        ? s.chapters[s.current_chapter_index].title
+        : "";
+    const chapSub = el("mediaChapterSub");
+    if (chapSub.textContent !== curChap) {
+      chapSub.textContent = curChap;
+      chapSub.classList.toggle("hidden", !curChap);
+      renderChaptersIfChanged(s);
+    }
   }
 
   function renderPlaybackTick() {
@@ -430,21 +500,7 @@
     const dur = Math.max(0, s.duration_ms || 0);
     const isLive = dur === 0 && !s.seekable && (s.state === "playing" || s.state === "buffering");
     const pos = state.draggingScrub ? Math.round(state.scrubRatio * dur) : Math.max(0, s.position_ms || 0);
-    const pct = dur > 0 ? Math.min(100, Math.max(0, (pos / dur) * 100)) : 0;
-
-    el("timeElapsed").textContent = fmtTime(pos);
-    el("liveStreamBadge").classList.toggle("hidden", !isLive);
-    el("timeRemaining").classList.toggle("hidden", isLive);
-    el("timeRemaining").textContent = state.showRemaining
-      ? `-${fmtTime(Math.max(0, dur - pos))}`
-      : fmtTime(dur);
-
-    el("scrubberWrap").classList.toggle("non-seekable", dur <= 0 || isLive);
-    el("scrubberWrap").classList.toggle("seeking", Boolean(s.seeking) && !state.draggingScrub);
-    el("scrubberFill").style.width = `${pct.toFixed(3)}%`;
-    el("scrubberThumb").style.left = `${pct.toFixed(3)}%`;
-    el("scrubberWrap").setAttribute("aria-valuenow", String(Math.round(pct)));
-    el("scrubberWrap").setAttribute("aria-valuetext", `${fmtTime(pos)} of ${fmtTime(dur)}`);
+    renderScrubberVisual(pos, dur, isLive, s.seeking);
 
     // Fullscreen & PiP states
     el("playerStage").setAttribute("data-pip", state.isPip ? "true" : "false");
@@ -457,7 +513,9 @@
     // Volume / Speed / Sync labels
     if (volumeSliderCtrl) {
       volumeSliderCtrl.setRange(0, s.max_volume || 150);
-      volumeSliderCtrl.setValue(s.volume);
+      if (!volumeSliderCtrl.isDragging()) {
+        volumeSliderCtrl.setValue(s.volume);
+      }
       volumeSliderCtrl.setMuted(s.muted);
     }
     el("volumeLabel").textContent = s.muted ? "Muted" : `${s.volume}%`;
@@ -757,8 +815,8 @@
       num.className = "queue-idx tabular";
       if (active) {
         num.appendChild(UI.svgIcon("play"));
-        num.querySelector("svg").style.width = "12px";
-        num.querySelector("svg").style.height = "12px";
+        num.querySelector("svg").style.width = "13.5px";
+        num.querySelector("svg").style.height = "13.5px";
       } else {
         num.textContent = String(idx + 1);
       }
@@ -1259,16 +1317,6 @@
         }
         return true;
       });
-      if (query) {
-        items = items
-          .slice()
-          .sort(
-            (a, b) =>
-              Math.min(rankSearchMatch(a.title, query), rankSearchMatch(a.path, query) + 5) -
-              Math.min(rankSearchMatch(b.title, query), rankSearchMatch(b.path, query) + 5)
-          );
-      }
-
       if (items.length === 0) {
         container.appendChild(
           query
@@ -1292,10 +1340,19 @@
         return;
       }
 
-      items = items.slice().sort((a, b) => {
+      const compareBySort = (a, b) => {
         if (state.librarySort === "modified") return (b.date_added_unix_ms || 0) - (a.date_added_unix_ms || 0);
         if (state.librarySort === "size") return (b.size_bytes || 0) - (a.size_bytes || 0);
         return a.title.localeCompare(b.title);
+      };
+      items = items.slice().sort((a, b) => {
+        if (query) {
+          const rankDiff =
+            Math.min(rankSearchMatch(a.title, query), rankSearchMatch(a.path, query) + 5) -
+            Math.min(rankSearchMatch(b.title, query), rankSearchMatch(b.path, query) + 5);
+          if (rankDiff !== 0) return rankDiff;
+        }
+        return compareBySort(a, b);
       });
 
       const grid = document.createElement("div");
@@ -1938,7 +1995,7 @@
         lbl.textContent = cfg.title;
         line.appendChild(lbl);
 
-        if (cfg.effect) {
+        if (cfg.effect && cfg.effect !== "Immediate") {
           const b = document.createElement("span");
           b.className = "cv-badge" + (cfg.effectTone ? ` ${cfg.effectTone}` : "");
           b.textContent = cfg.effect;
@@ -2269,11 +2326,22 @@
           addFolderBtn.className = "btn-secondary";
           addFolderBtn.textContent = "Add folder";
           addFolderBtn.addEventListener("click", () => post({ type: "pick_library_folder" }));
-          addRow(g2, {
+          const folderRow = addRow(g2, {
             title: `Indexed library folders (${folderCount})`,
             desc: "Scanned strictly on demand with zero background indexing services.",
             control: addFolderBtn,
           });
+          const folderLabel = folderRow.querySelector(".setting-label");
+          state.settingsModalHooks = {
+            syncSystem() {
+              statusBadge.className = "cv-badge " + (state.associationsRegistered ? "success" : "");
+              statusBadge.textContent = state.associationsRegistered ? "Registered" : "Not registered";
+              regBtn.textContent = state.associationsRegistered ? "Re-register" : "Register";
+              unregBtn.disabled = !state.associationsRegistered;
+              const cnt = ((state.settings && state.settings.library_folders) || []).length;
+              if (folderLabel) folderLabel.textContent = `Indexed library folders (${cnt})`;
+            },
+          };
           const privBadge = document.createElement("span");
           privBadge.className = "cv-badge success";
           privBadge.textContent = "100% Offline";
@@ -2282,6 +2350,8 @@
             desc: "Independent Rust media player (GPL-3.0-or-later). Zero telemetry, zero accounts, zero auto-updaters.",
             control: privBadge,
           });
+        } else {
+          state.settingsModalHooks = null;
         }
       }
 
@@ -2309,7 +2379,10 @@
       resetBtn.type = "button";
       resetBtn.className = "btn-ghost danger";
       resetBtn.textContent = "Restore defaults";
-      resetBtn.addEventListener("click", () => post({ type: "reset_settings" }));
+      resetBtn.addEventListener("click", () => {
+        state.pendingSettingsReset = true;
+        post({ type: "reset_settings" });
+      });
 
       const right = document.createElement("div");
       right.className = "modal-footer-right";
@@ -2332,9 +2405,21 @@
     const tooltip = el("scrubberTooltip");
     const ttTime = el("tooltipTime");
     const ttChap = el("tooltipChap");
+    let cachedWrapRect = null;
+    let cachedTooltipW = 68;
+    let lastTooltipSig = "";
+
+    function refreshWrapRect() {
+      cachedWrapRect = wrap.getBoundingClientRect();
+      return cachedWrapRect;
+    }
+
+    window.addEventListener("resize", () => {
+      cachedWrapRect = null;
+    });
 
     function ratioFromEvent(e) {
-      const rect = wrap.getBoundingClientRect();
+      const rect = cachedWrapRect && cachedWrapRect.width > 0 ? cachedWrapRect : refreshWrapRect();
       if (rect.width <= 0) return 0;
       return Math.min(1, Math.max(0, (e.clientX - rect.left) / rect.width));
     }
@@ -2347,7 +2432,7 @@
         return;
       }
       const targetMs = Math.round(ratio * dur);
-      ttTime.textContent = fmtTime(targetMs);
+      const timeStr = fmtTime(targetMs);
       hoverFill.style.width = `${(ratio * 100).toFixed(2)}%`;
 
       let chapTitle = "";
@@ -2356,14 +2441,20 @@
           if (ch.start_ms <= targetMs) chapTitle = ch.title;
         }
       }
-      ttChap.textContent = chapTitle;
-      ttChap.style.display = chapTitle ? "block" : "none";
 
-      // Clamp tooltip horizontally so it never clips off left or right window edges
-      const wrapRect = wrap.getBoundingClientRect();
-      const ttW = tooltip.getBoundingClientRect().width || 68;
+      const ttSig = `${timeStr}|${chapTitle}`;
+      if (ttSig !== lastTooltipSig) {
+        lastTooltipSig = ttSig;
+        ttTime.textContent = timeStr;
+        ttChap.textContent = chapTitle;
+        ttChap.style.display = chapTitle ? "block" : "none";
+        cachedTooltipW = tooltip.offsetWidth || 68;
+      }
+
+      // Clamp tooltip horizontally using cached geometry (zero per-frame layout thrashing)
+      const wrapRect = cachedWrapRect && cachedWrapRect.width > 0 ? cachedWrapRect : refreshWrapRect();
       const rawPx = ratio * wrapRect.width;
-      const half = ttW / 2 + 4;
+      const half = cachedTooltipW / 2 + 4;
       const clampedPx = Math.max(half, Math.min(wrapRect.width - half, rawPx));
       tooltip.style.left = `${Math.round(clampedPx)}px`;
       tooltip.classList.add("visible");
@@ -2372,6 +2463,7 @@
     function cancelDrag() {
       if (!state.draggingScrub) return;
       state.draggingScrub = false;
+      state.lastSentSeekMs = null;
       wrap.classList.remove("dragging");
       tooltip.classList.remove("visible");
       post({ type: "seek_absolute_ms", position_ms: state.preDragPosMs });
@@ -2379,6 +2471,10 @@
       renderPlaybackTick();
       showOsd("Seek cancelled");
     }
+
+    wrap.addEventListener("pointerenter", () => {
+      refreshWrapRect();
+    });
 
     wrap.addEventListener("pointermove", (e) => {
       const s = state.snapshot;
@@ -2388,12 +2484,14 @@
       updateHoverPreview(r);
       if (state.draggingScrub) {
         state.scrubRatio = r;
-        renderPlaybackTick();
+        const targetMs = Math.round(r * dur);
+        renderScrubberVisual(targetMs, dur, false, false);
         // Throttled live preview seek (~65ms) so frame responds smoothly while scrubbing
         const now = performance.now();
-        if (now - state.lastLiveSeekAt >= 65) {
+        if (now - state.lastLiveSeekAt >= 65 && targetMs !== state.lastSentSeekMs) {
           state.lastLiveSeekAt = now;
-          post({ type: "seek_absolute_ms", position_ms: Math.round(r * dur) });
+          state.lastSentSeekMs = targetMs;
+          post({ type: "seek_absolute_ms", position_ms: targetMs });
         }
       }
     });
@@ -2401,6 +2499,7 @@
     wrap.addEventListener("pointerleave", () => {
       if (!state.draggingScrub) {
         tooltip.classList.remove("visible");
+        cachedWrapRect = null;
       }
     });
 
@@ -2409,17 +2508,20 @@
       const dur = s ? Math.max(0, s.duration_ms || 0) : 0;
       if (dur <= 0 || !s.seekable) return;
       e.preventDefault();
+      refreshWrapRect();
       wrap.setPointerCapture(e.pointerId);
       state.preDragPosMs = Math.max(0, s.position_ms || 0);
       state.draggingScrub = true;
       wrap.classList.add("dragging");
       state.scrubRatio = ratioFromEvent(e);
+      const targetMs = Math.round(state.scrubRatio * dur);
       updateHoverPreview(state.scrubRatio);
       syncOverlayBlocker();
-      renderPlaybackTick();
+      renderScrubberVisual(targetMs, dur, false, false);
       // Immediate first seek so clicking any spot on the timeline responds instantaneously
       state.lastLiveSeekAt = performance.now();
-      post({ type: "seek_absolute_ms", position_ms: Math.round(state.scrubRatio * dur) });
+      state.lastSentSeekMs = targetMs;
+      post({ type: "seek_absolute_ms", position_ms: targetMs });
     });
 
     wrap.addEventListener("pointerup", (e) => {
@@ -2429,7 +2531,13 @@
       tooltip.classList.remove("visible");
       const dur = state.snapshot ? Math.max(0, state.snapshot.duration_ms || 0) : 0;
       const targetMs = Math.round(state.scrubRatio * dur);
-      post({ type: "seek_absolute_ms", position_ms: targetMs });
+      if (state.snapshot) {
+        state.snapshot.position_ms = targetMs;
+      }
+      if (targetMs !== state.lastSentSeekMs) {
+        post({ type: "seek_absolute_ms", position_ms: targetMs });
+      }
+      state.lastSentSeekMs = null;
       syncOverlayBlocker();
       if (wrap.hasPointerCapture(e.pointerId)) {
         wrap.releasePointerCapture(e.pointerId);
@@ -2532,7 +2640,14 @@
         return;
       }
 
-      if (state.mode !== "player" || state.modalKind !== null) return;
+      if (
+        state.mode !== "player" ||
+        state.modalKind !== null ||
+        UI.PopoverManager.isOpen() ||
+        UI.ContextMenu.isOpen()
+      ) {
+        return;
+      }
       post({ type: "user_activity" });
 
       // Window size presets (Alt+1..4 for 50%/100%/150%/Fit, Ctrl+=/− for ±10%)
@@ -2900,7 +3015,20 @@
     );
 
     let lastPointerIpcAt = 0;
-    el("playerStage").addEventListener("pointermove", () => {
+    let lastPointerX = null;
+    let lastPointerY = null;
+    el("playerStage").addEventListener("pointermove", (e) => {
+      // Ignore Blink synthetic pointermove events triggered by 120ms scrubber DOM updates
+      // when the physical cursor has not moved (>= 2px threshold prevents stuck-HUD auto-hide bug).
+      if (
+        lastPointerX !== null &&
+        Math.abs(e.clientX - lastPointerX) < 2 &&
+        Math.abs(e.clientY - lastPointerY) < 2
+      ) {
+        return;
+      }
+      lastPointerX = e.clientX;
+      lastPointerY = e.clientY;
       const now = performance.now();
       const hudHidden = Boolean(state.snapshot && state.snapshot.controls_hidden);
       if (hudHidden || now - lastPointerIpcAt >= 180) {
@@ -3017,11 +3145,14 @@
           state.library = msg.library || [];
           state.playlists = msg.playlists || [];
           state.thumbs = msg.thumbs || {};
+          state.homeDirty = false;
+        } else {
+          state.homeDirty = true;
         }
         state.snapshot = msg.snapshot;
         state.queue = msg.queue || [];
         applyVisualSettings(state.settings);
-        if (msg.initial_mode) setMode(msg.initial_mode);
+        if (msg.initial_mode) setMode(msg.initial_mode, true);
         if (state.mode === "home") renderHome();
         renderPlaybackTick();
         break;
@@ -3029,7 +3160,16 @@
         state.settings = msg.settings;
         state.associationsRegistered = Boolean(msg.associations_registered);
         applyVisualSettings(state.settings);
-        if (state.modalKind === "settings") renderSettingsModal();
+        if (state.modalKind === "settings") {
+          if (state.pendingSettingsReset) {
+            state.pendingSettingsReset = false;
+            renderSettingsModal();
+          } else if (state.settingsModalHooks) {
+            state.settingsModalHooks.syncSystem();
+          }
+        } else {
+          state.pendingSettingsReset = false;
+        }
         if (state.mode === "home" && state.homeTab === "library") renderHome();
         break;
       case "library_scan_state":
@@ -3052,7 +3192,7 @@
           state.snapshot.buffering = msg.buffering;
           state.snapshot.buffering_percent = msg.buffering_percent;
           state.snapshot.current_chapter_index = msg.current_chapter_index;
-          renderPlaybackTick();
+          renderTickOnly();
         }
         break;
       case "telemetry":
@@ -3065,7 +3205,12 @@
         if (msg.library) state.library = msg.library;
         if (msg.playlists) state.playlists = msg.playlists;
         if (msg.thumbs) state.thumbs = msg.thumbs;
-        if (state.mode === "home") renderHome();
+        if (state.mode === "home") {
+          state.homeDirty = false;
+          renderHome();
+        } else {
+          state.homeDirty = true;
+        }
         break;
       case "window_state":
         state.isFullscreen = Boolean(msg.fullscreen);
