@@ -1,4 +1,4 @@
-/* Cineveil Flagship Frontend Controller (v0.2.0)
+/* Cineveil Flagship Frontend Controller (v0.3.0)
  * Zero external frameworks, strictly safe DOM APIs, dirty-checked rendering,
  * accessible custom components (CvUI), and iOS-inspired interruptible playback UX.
  */
@@ -2346,7 +2346,7 @@
           privBadge.className = "cv-badge success";
           privBadge.textContent = "100% Offline";
           addRow(g2, {
-            title: "Cineveil v0.2.0",
+            title: "Cineveil v0.3.0",
             desc: "Independent Rust media player (GPL-3.0-or-later). Zero telemetry, zero accounts, zero auto-updaters.",
             control: privBadge,
           });

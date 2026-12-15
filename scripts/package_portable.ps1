@@ -3,7 +3,7 @@
     Assemble and optionally verify a self-contained Windows x64 Portable ZIP for Cineveil.
 #>
 param(
-    [string]$Version = "0.2.0",
+    [string]$Version = "0.3.0",
     [string]$LibMpvPath = ".\vendor\libmpv\libmpv-2.dll",
     [string]$OutDir = ".\release-out",
     [switch]$SkipBuild,

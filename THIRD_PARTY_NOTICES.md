@@ -2,7 +2,7 @@
 
 Cineveil is licensed under **GPL-3.0-or-later** (see [LICENSE](LICENSE)).
 
-A complete automated audit of all **306** packages in `Cargo.lock` (`4` Cineveil crates + `302` third-party crates) is maintained in [docs/upstream/LICENSE_PROVENANCE.md](docs/upstream/LICENSE_PROVENANCE.md).
+A complete automated audit of all **309** packages in `Cargo.lock` (`4` Cineveil crates + `305` third-party crates) is maintained in [docs/upstream/LICENSE_PROVENANCE.md](docs/upstream/LICENSE_PROVENANCE.md).
 
 ---
 
@@ -22,13 +22,12 @@ Portable Windows x64 releases bundle a prebuilt `libmpv-2.dll` dynamic library l
 
 ## 2. Direct Rust Workspace Dependencies
 
-Generated directly from `cargo metadata` for Cineveil `v0.2.0` (all 302 transitive crates verified GPL-3.0-compatible: MIT, Apache-2.0, ISC, BSD, MPL-2.0, Zlib, Unicode-3.0, CC0-1.0):
+Generated directly from `cargo metadata` for Cineveil `v0.3.0` (all 305 transitive crates verified GPL-3.0-compatible: MIT, Apache-2.0, ISC, BSD, MPL-2.0, Zlib, Unicode-3.0, Unlicense, CC0-1.0, LGPL-2.1-or-later):
 
 | Crate | Version | License | Repository |
 | :--- | :--- | :--- | :--- |
 | `libloading` | `0.9.1` | ISC | https://github.com/nagisa/rust_libloading/ |
 | `rand` | `0.10.4` | MIT OR Apache-2.0 | https://github.com/rust-random/rand |
-| `regex` | `1.13.2` | MIT OR Apache-2.0 | https://github.com/rust-lang/regex |
 | `rusqlite` *(bundles SQLite)* | `0.43.0` | MIT *(SQLite: Public Domain)* | https://github.com/rusqlite/rusqlite |
 | `serde` | `1.0.229` | MIT OR Apache-2.0 | https://github.com/serde-rs/serde |
 | `serde_json` | `1.0.154` | MIT OR Apache-2.0 | https://github.com/serde-rs/json |
@@ -39,7 +38,7 @@ Generated directly from `cargo metadata` for Cineveil `v0.2.0` (all 302 transiti
 | `windows-sys` | `0.61.2` | MIT OR Apache-2.0 | https://github.com/microsoft/windows-rs |
 | `wry` | `0.58.2` | Apache-2.0 OR MIT | https://github.com/tauri-apps/wry |
 
-Development/testing-only crates (`proptest` `1.12.0`, `tempfile` `3.23.0`, MIT OR Apache-2.0) are not linked into release executables.
+Development/testing-only crates (`proptest` `1.12.0` + its transitive `regex`, `tempfile` `3.23.0`, MIT OR Apache-2.0) are not linked into release executables.
 
 ---
 

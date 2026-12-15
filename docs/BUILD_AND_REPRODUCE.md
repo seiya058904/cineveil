@@ -21,12 +21,13 @@
 cargo fmt --all -- --check
 cargo clippy --workspace --all-targets -- -D warnings
 
-# Run full workspace tests (59 tests: unit, oracle, proptest, SQLite corruption salvage,
-# HKCU association roundtrip, CWD-safe DLL guard, XSS/zero-generic-control guards, live libmpv)
+# Run full workspace tests (70 tests: unit, oracle, proptest, SQLite durability/salvage,
+# EntryGenTracker fencing, HKCU association roundtrip, CWD-safe DLL guard, GDI+ downscaler,
+# XSS/zero-generic-control guards, live libmpv)
 # Note: The live libmpv integration test skips cleanly if vendor/libmpv/libmpv-2.dll is absent (e.g., CI).
 cargo test --workspace
 
-# Build optimized stripped release executable (Thin LTO, ~5.45 MiB)
+# Build optimized stripped release executable (Thin LTO, ~4.51 MiB)
 cargo build --release --bin cineveil-app
 ```
 
@@ -50,12 +51,12 @@ cargo run --release -p cineveil-engine --example stage5_stress -- "path\to\test-
 ```powershell
 # Builds release binary (unless -SkipBuild is passed), bundles libmpv-2.dll + portable.flag + notices,
 # enforces strict zero-runtime-data ZIP hygiene, and writes:
-#   release-out/Cineveil-0.2.0-windows-x64-portable.zip
+#   release-out/Cineveil-0.3.0-windows-x64-portable.zip
 #   release-out/SHA256SUMS.txt
-.\scripts\package_portable.ps1 -Version 0.2.0
+.\scripts\package_portable.ps1 -Version 0.3.0
 ```
 
 To verify the resulting ZIP in a clean isolated temp folder (with `CINEVEIL_LIBMPV_PATH` unset and no access to `vendor/`):
 ```powershell
-.\scripts\package_portable.ps1 -Version 0.2.0 -SkipBuild -VerifyCleanMedia "path\to\sample_4k.mkv"
+.\scripts\package_portable.ps1 -Version 0.3.0 -SkipBuild -VerifyCleanMedia "path\to\sample_4k.mkv"
 ```

@@ -1,4 +1,4 @@
-/* Cineveil Reusable Accessible UI Components (v0.2.0)
+/* Cineveil Reusable Accessible UI Components (v0.3.0)
  * Strictly safe DOM APIs (zero HTML-string injection / zero external dependencies).
  * Provides: svgIcon, createSelect, createSegmented, createSwitch, createSlider,
  * PopoverManager, ContextMenu, TooltipManager, FocusTrap.

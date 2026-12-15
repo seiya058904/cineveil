@@ -205,7 +205,7 @@ dependencies = [
 
 [[package]]
 name = "cineveil-app"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "cineveil-core",
  "cineveil-engine",
@@ -220,7 +220,7 @@ dependencies = [
 
 [[package]]
 name = "cineveil-core"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "proptest",
  "rand",
@@ -234,7 +234,7 @@ dependencies = [
 
 [[package]]
 name = "cineveil-engine"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "cineveil-core",
  "libloading",
@@ -247,7 +247,7 @@ dependencies = [
 
 [[package]]
 name = "cineveil-platform"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "windows-sys 0.61.2",
 ]

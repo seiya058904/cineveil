@@ -20,7 +20,7 @@
   <a href="https://github.com/seiya058904/cineveil/releases/latest"><img src="https://img.shields.io/github/v/release/seiya058904/cineveil?style=flat-square&amp;label=release&amp;color=D4A11E&amp;labelColor=11181F" alt="Latest release" /></a>
   <img src="https://img.shields.io/badge/Windows-10%20%2F%2011%20x64-2C4355?style=flat-square&amp;labelColor=11181F" alt="Windows 10 and 11 x64" />
   <img src="https://img.shields.io/badge/Rust-libmpv%20gpu--next-375266?style=flat-square&amp;labelColor=11181F" alt="Rust and libmpv gpu-next" />
-  <img src="https://img.shields.io/badge/hidden%20HUD-0.0%20ms%20CPU-2E6D5B?style=flat-square&amp;labelColor=11181F" alt="0.0 ms hidden HUD CPU overhead" />
+  <img src="https://img.shields.io/badge/hidden%20HUD-0.038%25%20CPU-2E6D5B?style=flat-square&amp;labelColor=11181F" alt="0.038% hidden HUD average CPU over 20-minute 4K soak" />
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-GPL--3.0--or--later-4B5E6D?style=flat-square&amp;labelColor=11181F" alt="GPL-3.0-or-later license" /></a>
 </p>
 
@@ -40,7 +40,7 @@
   <a href="#build">Build</a>
 </p>
 
-<p><sub>5.45 MiB RUST BINARY &nbsp;·&nbsp; PORTABLE ZIP &nbsp;·&nbsp; NO TELEMETRY &nbsp;·&nbsp; NO ACCOUNTS &nbsp;·&nbsp; NO BACKGROUND SERVICES</sub></p>
+<p><sub>4.51 MiB RUST BINARY &nbsp;·&nbsp; PORTABLE ZIP &nbsp;·&nbsp; NO TELEMETRY &nbsp;·&nbsp; NO ACCOUNTS &nbsp;·&nbsp; NO BACKGROUND SERVICES</sub></p>
 
 </div>
 
@@ -48,7 +48,7 @@
 
 > **Unzip and press play.**
 >
-> Cineveil renders video directly through native `libmpv` (`vo=gpu-next` + `d3d11va`) on a Win32 surface, while its Obsidian Cinema Glass HUD lives on a separate DirectComposition overlay. Once playback starts and your pointer settles, the overlay fades away and hides completely—leaving unobstructed video with **`0.0 ms` WebView2 CPU overhead** and **`0` dropped frames** on 4K 10-bit HEVC.
+> Cineveil renders video directly through native `libmpv` (`vo=gpu-next` + `d3d11va`) on a Win32 surface, while its Obsidian Cinema Glass HUD lives on a separate DirectComposition overlay. Once playback starts and your pointer settles, the overlay fades away and hides completely—leaving unobstructed video with **near-zero WebView2 CPU overhead** (`0.0 ms` in short windows; `0.038%` avg across a 20-minute 4K soak) and **`0` dropped frames** on 4K 10-bit HEVC.
 
 > [!NOTE]
 > Cineveil is an independent open-source media player licensed under **GPL-3.0-or-later**. Its playback ergonomics and behavioral contracts are inspired by [Screenbox](https://github.com/huynhsontung/Screenbox), rebuilt from scratch in Rust with an independent visual identity and codebase. Cineveil is not affiliated with or endorsed by the Screenbox project.
@@ -63,7 +63,7 @@ Every control stays quiet until you reach for it—centered smoked-glass transpo
 
 <p align="center">
   <a href="docs/screenshots/cineveil-player-hud.webp">
-    <img src="docs/screenshots/cineveil-player-hud.webp" width="100%" alt="Cineveil v0.2.0 Cinema Player HUD playing Nordic Dusk Study with embedded chapters, subtitle rendering, translucent glass orbs, and warm-amber active subtitle indicator" />
+    <img src="docs/screenshots/cineveil-player-hud.webp" width="100%" alt="Cineveil v0.3.0 Cinema Player HUD playing Nordic Dusk Study with embedded chapters, subtitle rendering, translucent glass orbs, and warm-amber active subtitle indicator" />
   </a>
 </p>
 <p align="center"><sub><strong>Immersive Cinema HUD</strong> · Chapter markers, active subtitle cue, floating scrubber, and protective bottom scrim</sub></p>
@@ -129,7 +129,7 @@ Every control stays quiet until you reach for it—centered smoked-glass transpo
 
 </details>
 
-<p align="center"><sub>Captured directly from Cineveil <code>v0.2.0</code> on Windows 11 using original procedural synthetic media · Click any image to inspect full resolution.</sub></p>
+<p align="center"><sub>Captured directly from Cineveil on Windows 11 using original procedural synthetic media (Audio Stage &amp; Settings refreshed in <code>v0.3.0</code>) · Click any image to inspect full resolution.</sub></p>
 
 ---
 
@@ -146,8 +146,8 @@ Every control stays quiet until you reach for it—centered smoked-glass transpo
     </td>
     <td width="50%" valign="top">
       <h3>Interruptible Disappearing HUD</h3>
-      <p><sub>230 MS FADE-OUT · 0.0 MS HIDDEN CPU · INSTANT WAKE</sub></p>
-      <p>Smooth delayed <code>SW_HIDE</code> removes the UI window during playback while keeping click-to-pause, double-click fullscreen, mouse-wheel volume, and right-click wake responsive directly on the video surface.</p>
+      <p><sub>230 MS FADE-OUT · 0.038% SOAK CPU · FULL NATIVE KEYS</sub></p>
+      <p>Smooth delayed <code>SW_HIDE</code> removes the UI window during playback while keeping native keyboard shortcuts, click-to-pause, double-click fullscreen, mouse-wheel volume, and right-click wake responsive directly on the video surface.</p>
     </td>
   </tr>
   <tr>
@@ -200,27 +200,30 @@ Separating GPU video presentation (`MainHWND`) from the owned WebView2 overlay m
   <img src="assets/brand/cineveil-architecture.svg" width="100%" alt="Cineveil Dual-Surface Native Architecture diagram showing cineveil-core (0 unsafe), native libmpv MainHWND GPU surface, separable DirectComposition HUD (0.0 ms CPU hidden), and cineveil-platform Win32 shell" />
 </p>
 
-### Interleaved A/B Benchmark (`v0.2.0` vs `v0.1.0`)
+### Interleaved ABBA Benchmark (`v0.3.0` vs `v0.2.0`)
 
-Measured on Windows 11 x64 (`3840×2160 @ 175% DPI`, AMD Ryzen 7 9700X, Radeon RX 7900 XT) in symmetric portable sandboxes over identical **4K HEVC 10-bit** footage. Full methodology and adversarial stress results are published in [docs/PERFORMANCE_REPORT.md](docs/PERFORMANCE_REPORT.md).
+Measured on Windows 11 x64 (`3840×2160 @ 175% DPI`, AMD Ryzen 7 9700X, Radeon RX 7900 XT) in symmetric isolated portable sandboxes over identical **4K HEVC 10-bit** footage. Measurement definitions (`first_frame_ms` main-loop receipt vs `engine_reconfig_ms` engine callback, WS vs Private Bytes, sampled windows vs sustained soak) and full adversarial results are published in [docs/PERFORMANCE_REPORT.md](docs/PERFORMANCE_REPORT.md).
 
-| Metric | `v0.1.0` Median | `v0.2.0` Median | Delta |
+| Metric | `v0.2.0` Median | `v0.3.0` Median | Delta |
 | :--- | ---: | ---: | ---: |
-| Native Window + Engine Init (`N=5` pairs) | `278.51 ms` | **`275.75 ms`** *(p95 `277.88`)* | **`-2.76 ms`** |
-| **4K HEVC 10-bit First Video Frame** (`N=5` pairs) | `493.36 ms` | **`488.79 ms`** *(p95 `491.98`)* | **`-4.57 ms`** |
-| Playing 4K (HUD hidden, `N=3`) — Dropped / WebView2 CPU | `0` / `0.0 ms` | **`0`** / **`0.0 ms`** | Zero overhead |
-| Playing 4K (HUD hidden, `N=3`) — Total Process-Tree WS | `523.78 MB` | **`519.11 MB`** | **`-4.67 MB`** |
-| Paused 4K (`N=3`) — Total WS / WebView2 CPU | `523.57 MB` / `15.6 ms` | **`514.18 MB`** / **`0.0 ms`** | **`-9.39 MB`** |
-| Idle Home (`N=3`) — Total WS / WebView2 CPU | `377.16 MB` / `15.6 ms` | **`364.82 MB`** / **`0.0 ms`** | **`-12.34 MB`** |
-| End-to-End 4K `SeekCompleted` (`N=20` seeks) | — | **`214.63 ms`** *(p95 `306.79`)* | `0.002 ms` dispatch |
-| Stripped Release Executable (`cineveil.exe`) | `5.16 MiB` | **`5.45 MiB`** | Thin LTO + SQLite |
+| **4K HEVC 10-bit First Video Frame** (`N=16` warm pairs) | `511.60 ms` *(p95 `522.35`)* | **`302.23 ms`** *(p95 `320.75`; engine `158.42 ms`)* | **`-40.9%`** (`-209.37 ms`) |
+| **Player UI Ready** (`N=16` warm pairs) | `416.06 ms` *(p95 `433.58`)* | **`319.52 ms`** *(p95 `344.14`)* | **`-23.2%`** (`-96.54 ms`) |
+| **Cold 4K First Video Frame** (`N=1` fresh `data/`) | `593.59 ms` | **`329.11 ms`** *(UI ready `418.17 ms`)* | **`-44.6%`** (`-264.48 ms`) |
+| Playing 4K (HUD hidden, `N=3`) — Total WS / Private | `556.47` / `829.24 MB` | **`525.92`** / **`774.34 MB`** | **`-30.55`** / **`-54.90 MB`** |
+| Paused 4K (`N=3`) — Total WS / Private | `549.26` / `841.21 MB` | **`520.14`** / **`810.47 MB`** | **`-29.12`** / **`-30.74 MB`** |
+| Idle Home (`N=3`) — Total WS / Sampled CPU | `369.45 MB` / `0.0 ms` | **`363.84 MB`** / **`0.0 ms`** | **`-5.61 MB`** |
+| **End-to-End 4K `SeekCompleted`** (`N=20` seeks) | `214.63 ms` *(p95 `306.79`)* | **`61.23 ms`** *(p95 `92.52`)* | **`-71.5%`** (`0.002 ms` dispatch) |
+| **20.25-Min 4K Soak** (`10` cycles + `3×` FS + `~13` loops) | — | **`0` dropped · `0` handle leak · `0.038%` WV2 CPU** | `WAL = 0 B`, `exit = 0` |
+| **Cached 4K Poster Thumbnail** | `677.9 KB` (`3840×2160`) | **`9.1 KB`** (`480×270`) | **`-98.7%`** |
+| **Stripped Release Executable (`cineveil.exe`)** | `5.45 MiB` | **`4.51 MiB`** | **`-17.2%`** (`-980 KiB`) |
 
 <details>
 <summary><strong>Verification boundaries &amp; adversarial test summary</strong></summary>
 
-- **Adversarial & Regression Suite (`59/59` passing + `stage5_stress`)**: Passed 50× rapid seek storm, 20× multi-codec/HDR10/AV1/CJK+Emoji/corrupt open-close recovery, corrupt `.srt`/`.ass` injection, **474-char `\\?\` Windows extended long path**, SQLite page-corruption playlist salvage, CWD-safe DLL guard, and live reversible 18-extension `HKCU` registration roundtrip.
-- **HDR Display Pass-Through**: 4K 10-bit PQ BT.2020 HDR10 decoding and `libplacebo` BT.2390 tone-mapping (`target-colorspace-hint=yes`) are verified with `0` dropped frames; physical HDR monitor pass-through mode was not tested on this display.
-- **Display Scaling**: Verified live at native `175%` DPI (`3840×2160`) and responsive window sizes `420×260` through `4K`; independent OS DPI switching (`100%/125%/150%/200%`) was not individually exercised on this single monitor.
+- **Adversarial & Regression Suite (`70/70` passing + `stage5_stress` + `stage1_probe`)**: Passed 50× rapid seek storm, 20× multi-codec/HDR10/AV1/CJK+Emoji/corrupt open-close recovery, corrupt `.srt`/`.ass` injection, **474-char `\\?\` Windows extended long path**, `PRAGMA synchronous=FULL` durable playlist commits + exit `wal_checkpoint(TRUNCATE)`, SQLite page-corruption playlist salvage, `EntryGenTracker` race fencing, CWD-safe `libmpv-2.dll` / System32 `gdiplus.dll` guards, and live reversible 18-extension `HKCU` registration roundtrip.
+- **CPU Measurement Honesty**: `0.0 ms` in short steady-state windows (`4–9 s`) reflects Windows' 15.6 ms kernel sampling granularity, not absolute zero CPU; across the 20.25-minute soak test's 30 quiet hidden-HUD windows (`900 s`), cumulative WebView2 CPU measured `343.7 ms` (`0.038%` average).
+- **HDR Display Pass-Through (Unverified Boundary)**: 4K 10-bit PQ BT.2020 HDR10 decoding and `libplacebo` BT.2390 tone-mapping (`target-colorspace-hint=yes`) are verified with `0` dropped frames; physical HDR monitor pass-through mode was not tested on this display.
+- **Display Scaling (Unverified Boundary)**: Verified live at native `175%` DPI (`3840×2160`) and responsive window sizes `420×260` through `4K`; independent OS DPI switching (`100%/125%/150%/200%`) was not individually exercised on this single monitor.
 
 </details>
 
@@ -230,14 +233,14 @@ Measured on Windows 11 x64 (`3840×2160 @ 175% DPI`, AMD Ryzen 7 9700X, Radeon R
 
 ## Download & Quick Start
 
-**[Get Cineveil v0.2.0 on GitHub Releases →](https://github.com/seiya058904/cineveil/releases/latest)**
+**[Get Cineveil v0.3.0 on GitHub Releases →](https://github.com/seiya058904/cineveil/releases/latest)**
 
-| Current release · `v0.2.0` | Download | Size |
+| Current release · `v0.3.0` | Download | Size |
 | :--- | :--- | ---: |
-| **Windows x64 Portable Archive** | [Cineveil-0.2.0-windows-x64-portable.zip](https://github.com/seiya058904/cineveil/releases/download/v0.2.0/Cineveil-0.2.0-windows-x64-portable.zip) | `48.03 MiB` |
-| **SHA-256 Checksums** | [SHA256SUMS.txt](https://github.com/seiya058904/cineveil/releases/download/v0.2.0/SHA256SUMS.txt) | `339 B` |
+| **Windows x64 Portable Archive** | [Cineveil-0.3.0-windows-x64-portable.zip](https://github.com/seiya058904/cineveil/releases/download/v0.3.0/Cineveil-0.3.0-windows-x64-portable.zip) | `47.71 MiB` |
+| **SHA-256 Checksums** | [SHA256SUMS.txt](https://github.com/seiya058904/cineveil/releases/download/v0.3.0/SHA256SUMS.txt) | `339 B` |
 
-1. **Extract** `Cineveil-0.2.0-windows-x64-portable.zip` to any writable folder.
+1. **Extract** `Cineveil-0.3.0-windows-x64-portable.zip` to any writable folder.
 2. **Launch `cineveil.exe`**, drop any media/subtitle/folder onto the window, or press <kbd>Ctrl</kbd>+<kbd>V</kbd> to open a path or stream URL from your clipboard.
 3. **Portable by default**: Because `portable.flag` sits beside `cineveil.exe`, all settings, SQLite history/playlists, thumbnails, and WebView2 state stay strictly inside `./data/`. Delete `portable.flag` to use `%LOCALAPPDATA%\Cineveil`.
 
@@ -246,11 +249,11 @@ Measured on Windows 11 x64 (`3840×2160 @ 175% DPI`, AMD Ryzen 7 9700X, Radeon R
 <details>
 <summary><strong>SHA-256 integrity verification &amp; unsigned binary note</strong></summary>
 
-Cineveil's community release binary is not commercially code-signed, so Windows SmartScreen may prompt on first run. Verify the archive hash against `SHA256SUMS.txt` before extracting:
+Cineveil's community release binary is not commercially code-signed, so Windows SmartScreen may prompt on first run. Verify the archive hash against `SHA256SUMS.txt` attached to the GitHub Release before extracting:
 
 ```powershell
-Get-FileHash .\Cineveil-0.2.0-windows-x64-portable.zip -Algorithm SHA256
-# Expected: d5e768b75d0a5086db14310f990a1e2decbdff0a0ec0a6b0ad45fcfa7ad5b141
+Get-FileHash .\Cineveil-0.3.0-windows-x64-portable.zip -Algorithm SHA256
+# Compare with SHA256SUMS.txt on the v0.3.0 GitHub Release page
 ```
 
 </details>
@@ -302,7 +305,7 @@ cargo fmt --all -- --check
 cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
 cargo build --release --bin cineveil-app
-.\scripts\package_portable.ps1 -Version 0.2.0
+.\scripts\package_portable.ps1 -Version 0.3.0
 ```
 
 <details>
