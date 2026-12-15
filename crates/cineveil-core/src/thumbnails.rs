@@ -5,6 +5,7 @@
 //! protocols), atomic commit via temporary staging files, and LRU eviction capped
 //! by both file count and total byte budget.
 
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
@@ -93,6 +94,32 @@ impl ThumbnailCache {
         (meta.is_file() && meta.len() > 0).then_some(key)
     }
 
+    /// Snapshot all valid cached thumbnail keys via a single `read_dir` scan (`O(cached_files)`
+    /// bounded at <=256 instead of `O(library_size)` per-file `stat()` calls).
+    #[must_use]
+    pub fn existing_keys_set(&self) -> HashSet<String> {
+        let mut keys = HashSet::new();
+        let Ok(entries) = std::fs::read_dir(&self.dir) else {
+            return keys;
+        };
+        for entry in entries.flatten() {
+            let name = entry.file_name();
+            let Some(name_str) = name.to_str() else {
+                continue;
+            };
+            let Some(stem) = name_str.strip_suffix(".jpg") else {
+                continue;
+            };
+            if is_valid_cache_key(stem)
+                && entry.file_type().is_ok_and(|ft| ft.is_file())
+                && entry.metadata().is_ok_and(|m| m.len() > 0)
+            {
+                keys.insert(stem.to_owned());
+            }
+        }
+        keys
+    }
+
     /// Safely resolve a requested key (e.g. from `cineveil://localhost/thumb/<key>.jpg`)
     /// to an on-disk path strictly inside the cache directory.
     #[must_use]
@@ -115,10 +142,12 @@ impl ThumbnailCache {
     pub fn commit_staged(&self, location: &str) -> std::io::Result<PathBuf> {
         let tmp = self.stage_temp_path(location);
         let dst = self.path_for_location(location);
-        if dst.exists() {
-            let _ = std::fs::remove_file(&dst);
+        if std::fs::rename(&tmp, &dst).is_err() {
+            if dst.exists() {
+                let _ = std::fs::remove_file(&dst);
+            }
+            std::fs::rename(&tmp, &dst)?;
         }
-        std::fs::rename(&tmp, &dst)?;
         let _ = self.prune();
         Ok(dst)
     }

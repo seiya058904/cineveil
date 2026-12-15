@@ -133,11 +133,13 @@ impl AppSettings {
             .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
         let tmp = path.with_extension("json.tmp");
         std::fs::write(&tmp, json)?;
-        // On Windows, `rename` fails if destination exists; replace safely.
-        if path.exists() {
-            let _ = std::fs::remove_file(path);
+        // Rust's `std::fs::rename` uses atomic replace-if-exists on Windows; fall back only on error.
+        if std::fs::rename(&tmp, path).is_err() {
+            if path.exists() {
+                let _ = std::fs::remove_file(path);
+            }
+            std::fs::rename(&tmp, path)?;
         }
-        std::fs::rename(&tmp, path)?;
         Ok(())
     }
 }

@@ -175,6 +175,7 @@ pub struct PlayerController<B: PlaybackBackend> {
     audio_delay_ms: i64,
     aspect_ratio: String,
     tracks: Vec<MediaTrack>,
+    raw_chapters: Vec<RawChapter>,
     chapters: Vec<Chapter>,
     pending_resume_ms: Option<i64>,
     preferred_sub_applied: bool,
@@ -223,6 +224,7 @@ impl<B: PlaybackBackend> PlayerController<B> {
             audio_delay_ms: 0,
             aspect_ratio: "auto".to_owned(),
             tracks: Vec::new(),
+            raw_chapters: Vec::new(),
             chapters: Vec::new(),
             pending_resume_ms: None,
             preferred_sub_applied: false,
@@ -254,10 +256,16 @@ impl<B: PlaybackBackend> PlayerController<B> {
     pub fn update_settings(&mut self, mut next: AppSettings) {
         next.sanitize();
         let hwdec_changed = next.hwdec_mode != self.settings.hwdec_mode;
+        let vol_changed = next.volume != self.settings.volume;
+        let mute_changed = next.muted != self.settings.muted;
         self.queue.set_repeat_mode(next.repeat_mode);
         self.controls.hide_delay_ms = next.controls_hide_delay_secs * 1000;
-        let _ = self.backend.set_volume(f64::from(next.volume));
-        let _ = self.backend.set_muted(next.muted);
+        if vol_changed {
+            let _ = self.backend.set_volume(f64::from(next.volume));
+        }
+        if mute_changed {
+            let _ = self.backend.set_muted(next.muted);
+        }
         if hwdec_changed {
             let _ = self.backend.set_hwdec(next.hwdec_mode.as_mpv_value());
         }
@@ -274,6 +282,68 @@ impl<B: PlaybackBackend> PlayerController<B> {
 
     pub fn controls_mut(&mut self) -> &mut ControlsState {
         &mut self.controls
+    }
+
+    #[must_use]
+    pub fn state(&self) -> PlaybackState {
+        self.state
+    }
+
+    #[must_use]
+    pub fn current_location(&self) -> &str {
+        self.queue
+            .current_item()
+            .map_or("", |c| c.media.location.as_str())
+    }
+
+    #[must_use]
+    pub fn position_ms(&self) -> i64 {
+        self.position_ms
+    }
+
+    #[must_use]
+    pub fn duration_ms(&self) -> i64 {
+        self.duration_ms
+    }
+
+    #[must_use]
+    pub fn is_seeking(&self) -> bool {
+        self.seek_in_flight
+    }
+
+    #[must_use]
+    pub fn is_buffering(&self) -> bool {
+        self.buffering
+    }
+
+    #[must_use]
+    pub fn buffering_percent(&self) -> i64 {
+        self.buffering_percent
+    }
+
+    #[must_use]
+    pub fn speed(&self) -> f64 {
+        self.speed
+    }
+
+    #[must_use]
+    pub fn chapters(&self) -> &[Chapter] {
+        &self.chapters
+    }
+
+    #[must_use]
+    pub fn tracks(&self) -> &[MediaTrack] {
+        &self.tracks
+    }
+
+    #[must_use]
+    pub fn current_chapter_index(&self) -> Option<usize> {
+        chapter_index_at(&self.chapters, self.position_ms)
+    }
+
+    #[must_use]
+    pub fn has_pending_notifications(&self) -> bool {
+        !self.pending_notifications.is_empty()
     }
 
     pub fn drain_notifications(&mut self) -> Vec<AppNotification> {
@@ -485,6 +555,19 @@ impl<B: PlaybackBackend> PlayerController<B> {
         Ok(())
     }
 
+    pub fn frame_step(&mut self, forward: bool, now_ms: u64) -> Result<(), String> {
+        if forward {
+            self.backend.frame_step_forward()?;
+        } else {
+            self.backend.frame_step_backward()?;
+        }
+        if matches!(self.state, PlaybackState::Playing | PlaybackState::Ended) {
+            self.state = PlaybackState::Paused;
+            self.controls.set_playing(false, now_ms);
+        }
+        Ok(())
+    }
+
     pub fn stop(&mut self, now_ms: u64) -> Result<(), String> {
         self.flush_current_progress(now_ms);
         self.active_generation = self.active_generation.next();
@@ -494,6 +577,7 @@ impl<B: PlaybackBackend> PlayerController<B> {
         self.duration_ms = 0;
         self.seekable = false;
         self.tracks.clear();
+        self.raw_chapters.clear();
         self.chapters.clear();
         self.pending_resume_ms = None;
         self.seek_in_flight = false;
@@ -549,7 +633,7 @@ impl<B: PlaybackBackend> PlayerController<B> {
         let action = self.queue.previous(is_playing, self.position_ms);
         match action {
             NavigationAction::RestartCurrent => {
-                self.seek_absolute_ms(0)?;
+                self.seek_absolute_ms_at(0, now_ms)?;
             }
             NavigationAction::SelectIndex(_) => {
                 self.flush_current_progress(now_ms);
@@ -562,12 +646,15 @@ impl<B: PlaybackBackend> PlayerController<B> {
 
     pub fn set_volume(&mut self, volume: i32) -> Result<i32, String> {
         let clamped = volume.clamp(0, self.settings.max_volume.clamp(100, 200));
+        let unchanged = clamped == self.settings.volume;
         self.settings.volume = clamped;
         if clamped > 0 && self.settings.muted {
             self.settings.muted = false;
             self.backend.set_muted(false)?;
         }
-        self.backend.set_volume(f64::from(clamped))?;
+        if !unchanged {
+            self.backend.set_volume(f64::from(clamped))?;
+        }
         Ok(clamped)
     }
 
@@ -586,6 +673,9 @@ impl<B: PlaybackBackend> PlayerController<B> {
 
     pub fn set_speed(&mut self, speed: f64) -> Result<f64, String> {
         let clamped = ((speed * 100.0).round() / 100.0).clamp(0.25, 4.0);
+        if (clamped - self.speed).abs() < 1e-6 {
+            return Ok(self.speed);
+        }
         self.speed = clamped;
         self.backend.set_speed(clamped)?;
         Ok(clamped)
@@ -660,10 +750,18 @@ impl<B: PlaybackBackend> PlayerController<B> {
     }
 
     pub fn jump_to_chapter(&mut self, chapter_index: usize) -> Result<Option<i64>, String> {
-        let Some(ch) = self.chapters.get(chapter_index).cloned() else {
+        self.jump_to_chapter_at(chapter_index, 0)
+    }
+
+    pub fn jump_to_chapter_at(
+        &mut self,
+        chapter_index: usize,
+        now_ms: u64,
+    ) -> Result<Option<i64>, String> {
+        let Some(start_ms) = self.chapters.get(chapter_index).map(|c| c.start_ms) else {
             return Ok(None);
         };
-        let pos = self.seek_absolute_ms(ch.start_ms)?;
+        let pos = self.seek_absolute_ms_at(start_ms, now_ms)?;
         Ok(Some(pos))
     }
 
@@ -776,7 +874,7 @@ impl<B: PlaybackBackend> PlayerController<B> {
                 self.state = state;
                 self.controls
                     .set_playing(state == PlaybackState::Playing, now_ms);
-                self.try_apply_pending_resume();
+                self.try_apply_pending_resume(now_ms);
             }
             BackendEvent::PositionChanged {
                 generation,
@@ -855,6 +953,9 @@ impl<B: PlaybackBackend> PlayerController<B> {
                 if (self.duration_ms - duration_ms).abs() > 50 || self.duration_ms == 0 {
                     let prev_dur = self.duration_ms;
                     self.duration_ms = duration_ms.max(0);
+                    if !self.raw_chapters.is_empty() {
+                        self.chapters = sanitize_chapters(&self.raw_chapters, self.duration_ms);
+                    }
                     if prev_dur == 0
                         && self.duration_ms > 0
                         && self.settings.show_recent
@@ -896,7 +997,7 @@ impl<B: PlaybackBackend> PlayerController<B> {
                     return;
                 }
                 self.seekable = seekable;
-                self.try_apply_pending_resume();
+                self.try_apply_pending_resume(now_ms);
             }
             BackendEvent::BufferingChanged {
                 generation,
@@ -930,7 +1031,8 @@ impl<B: PlaybackBackend> PlayerController<B> {
                 if generation != self.active_generation {
                     return;
                 }
-                self.chapters = sanitize_chapters(&chapters, self.duration_ms);
+                self.raw_chapters = chapters;
+                self.chapters = sanitize_chapters(&self.raw_chapters, self.duration_ms);
             }
             BackendEvent::MediaLoaded { generation } => {
                 if generation != self.active_generation {
@@ -938,7 +1040,7 @@ impl<B: PlaybackBackend> PlayerController<B> {
                 }
                 self.last_error = None;
                 self.attach_discovered_subtitles();
-                self.try_apply_pending_resume();
+                self.try_apply_pending_resume(now_ms);
             }
             BackendEvent::MediaEnded { generation } => {
                 if generation != self.active_generation {
@@ -947,7 +1049,7 @@ impl<B: PlaybackBackend> PlayerController<B> {
                 self.flush_current_progress(now_ms);
                 match self.queue.handle_media_ended() {
                     NavigationAction::RestartCurrent => {
-                        let _ = self.seek_absolute_ms(0);
+                        let _ = self.seek_absolute_ms_at(0, now_ms);
                         let _ = self.backend.play();
                         self.state = PlaybackState::Playing;
                     }
@@ -1020,16 +1122,21 @@ impl<B: PlaybackBackend> PlayerController<B> {
         self.duration_ms = current.media.duration_ms.unwrap_or(0);
         self.seekable = false;
         self.tracks.clear();
+        self.raw_chapters.clear();
         self.chapters.clear();
         self.last_error = None;
         self.preferred_sub_applied = false;
         self.pending_resume_ms = None;
         self.seek_in_flight = false;
         self.seek_target_ms = None;
-        self.subtitle_delay_ms = 0;
-        self.audio_delay_ms = 0;
-        let _ = self.backend.set_subtitle_delay_secs(0.0);
-        let _ = self.backend.set_audio_delay_secs(0.0);
+        if self.subtitle_delay_ms != 0 {
+            self.subtitle_delay_ms = 0;
+            let _ = self.backend.set_subtitle_delay_secs(0.0);
+        }
+        if self.audio_delay_ms != 0 {
+            self.audio_delay_ms = 0;
+            let _ = self.backend.set_audio_delay_secs(0.0);
+        }
         self.controls.is_audio_only = current.media.media_kind == MediaKind::Music;
 
         let gen_id = self.backend.open(&current.media.location, false)?;
@@ -1090,13 +1197,13 @@ impl<B: PlaybackBackend> PlayerController<B> {
         Ok(())
     }
 
-    fn try_apply_pending_resume(&mut self) {
+    fn try_apply_pending_resume(&mut self, now_ms: u64) {
         let Some(pos) = self.pending_resume_ms else {
             return;
         };
         if self.seekable && !matches!(self.state, PlaybackState::Idle | PlaybackState::Opening) {
             self.pending_resume_ms = None;
-            let _ = self.seek_absolute_ms(pos);
+            let _ = self.seek_absolute_ms_at(pos, now_ms);
         }
     }
 
@@ -1152,6 +1259,12 @@ pub struct MockBackend {
     pub speed: f64,
     pub paused: bool,
     pub stopped_count: usize,
+    pub frame_step_forward_count: usize,
+    pub frame_step_backward_count: usize,
+    pub set_volume_calls: usize,
+    pub set_muted_calls: usize,
+    pub set_sub_delay_calls: usize,
+    pub set_audio_delay_calls: usize,
 }
 
 impl PlaybackBackend for MockBackend {
@@ -1178,17 +1291,21 @@ impl PlaybackBackend for MockBackend {
         Ok(())
     }
     fn frame_step_forward(&mut self) -> Result<(), String> {
+        self.frame_step_forward_count += 1;
         Ok(())
     }
     fn frame_step_backward(&mut self) -> Result<(), String> {
+        self.frame_step_backward_count += 1;
         Ok(())
     }
     fn set_volume(&mut self, volume: f64) -> Result<(), String> {
         self.volume = volume;
+        self.set_volume_calls += 1;
         Ok(())
     }
     fn set_muted(&mut self, muted: bool) -> Result<(), String> {
         self.muted = muted;
+        self.set_muted_calls += 1;
         Ok(())
     }
     fn set_speed(&mut self, speed: f64) -> Result<(), String> {
@@ -1204,9 +1321,11 @@ impl PlaybackBackend for MockBackend {
         Ok(())
     }
     fn set_subtitle_delay_secs(&mut self, _delay_secs: f64) -> Result<(), String> {
+        self.set_sub_delay_calls += 1;
         Ok(())
     }
     fn set_audio_delay_secs(&mut self, _delay_secs: f64) -> Result<(), String> {
+        self.set_audio_delay_calls += 1;
         Ok(())
     }
     fn add_external_subtitle(&mut self, path: &Path, _select: bool) -> Result<(), String> {
@@ -1612,5 +1731,79 @@ mod tests {
         assert!(ctrl.cycle_subtitle_track(true).unwrap().unwrap().is_none());
         let aud = ctrl.cycle_audio_track(true).unwrap().unwrap();
         assert!(aud.contains("Commentary"));
+    }
+
+    #[test]
+    fn chapters_before_duration_resanitize_and_frame_step_pauses_cleanly() {
+        let mut ctrl = PlayerController::new(MockBackend::default(), None, AppSettings::default());
+        ctrl.open_locations(vec![r"C:\Media\chapters.mkv".to_owned()], 0, None, 100)
+            .unwrap();
+        let session = ctrl.active_generation;
+        ctrl.on_backend_event(
+            BackendEvent::MediaLoaded {
+                generation: session,
+            },
+            110,
+        );
+        ctrl.on_backend_event(
+            BackendEvent::StateChanged {
+                generation: session,
+                state: PlaybackState::Playing,
+            },
+            115,
+        );
+        assert_eq!(ctrl.state(), PlaybackState::Playing);
+        // Zero-delay reset skipped on first open when already 0.0
+        assert_eq!(ctrl.backend().set_sub_delay_calls, 0);
+        assert_eq!(ctrl.backend().set_audio_delay_calls, 0);
+
+        // Chapters arrive BEFORE DurationChanged (common in libmpv startup)
+        ctrl.on_backend_event(
+            BackendEvent::ChaptersChanged {
+                generation: session,
+                chapters: vec![
+                    RawChapter {
+                        start_ms: 0,
+                        duration_ms: 0,
+                        title: "Opening".to_owned(),
+                    },
+                    RawChapter {
+                        start_ms: 50_000,
+                        duration_ms: 0,
+                        title: "Main".to_owned(),
+                    },
+                ],
+            },
+            120,
+        );
+        // Duration arrives later -> chapters re-sanitized to exact full range
+        ctrl.on_backend_event(
+            BackendEvent::DurationChanged {
+                generation: session,
+                duration_ms: 120_000,
+            },
+            130,
+        );
+        assert_eq!(ctrl.chapters().len(), 2);
+        assert_eq!(ctrl.chapters()[0].duration_ms, 50_000);
+        assert_eq!(ctrl.chapters()[1].duration_ms, 70_000);
+
+        // Frame step transitions Playing -> Paused and calls backend
+        ctrl.frame_step(true, 140).unwrap();
+        assert_eq!(ctrl.state(), PlaybackState::Paused);
+        assert_eq!(ctrl.backend().frame_step_forward_count, 1);
+        ctrl.frame_step(false, 150).unwrap();
+        assert_eq!(ctrl.backend().frame_step_backward_count, 1);
+
+        // Unchanged volume/settings updates do not emit redundant FFI traffic
+        let vol_calls_before = ctrl.backend().set_volume_calls;
+        let current_vol = ctrl.settings().volume;
+        ctrl.set_volume(current_vol).unwrap();
+        assert_eq!(ctrl.backend().set_volume_calls, vol_calls_before);
+        let mute_calls_before = ctrl.backend().set_muted_calls;
+        let unchanged_settings = ctrl.settings().clone();
+        ctrl.update_settings(unchanged_settings);
+        assert_eq!(ctrl.backend().set_volume_calls, vol_calls_before);
+        assert_eq!(ctrl.backend().set_muted_calls, mute_calls_before);
     }
 }

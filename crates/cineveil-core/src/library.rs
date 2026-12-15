@@ -39,11 +39,22 @@ pub fn scan_folders(
             if cancel.load(Ordering::Acquire) {
                 break;
             }
-            let path = entry.path();
-            let Ok(meta) = entry.metadata() else {
+            // Use `entry.file_type()` first (zero extra Win32 syscalls; populated by FindNextFileW)
+            // so ignored non-media files avoid per-file `stat()` overhead.
+            let Ok(ft) = entry.file_type() else {
                 continue;
             };
-            if meta.is_dir() {
+            let path = entry.path();
+            let (is_dir, is_file) = if ft.is_symlink() {
+                match entry.metadata() {
+                    Ok(m) => (m.is_dir(), m.is_file()),
+                    Err(_) => continue,
+                }
+            } else {
+                (ft.is_dir(), ft.is_file())
+            };
+
+            if is_dir {
                 if depth < max_depth {
                     // Skip hidden/system folders like `.git` or `$RECYCLE.BIN`
                     let hidden = path
@@ -56,7 +67,7 @@ pub fn scan_folders(
                 }
                 continue;
             }
-            if !meta.is_file() {
+            if !is_file {
                 continue;
             }
             let kind = media_kind_for_path(&path);
@@ -68,6 +79,9 @@ pub fn scan_folders(
             {
                 continue;
             }
+            let Ok(meta) = entry.metadata() else {
+                continue;
+            };
             let date_added_unix_ms = meta
                 .modified()
                 .ok()
@@ -92,7 +106,7 @@ pub fn scan_folders(
         }
     }
 
-    records.sort_by_key(|a| a.title.to_lowercase());
+    records.sort_by_cached_key(|a| a.title.to_lowercase());
     records
 }
 
@@ -112,7 +126,11 @@ pub fn discover_sibling_subtitles(media_path: &Path) -> Vec<PathBuf> {
 
     let candidates: Vec<String> = entries
         .flatten()
-        .filter(|e| e.metadata().is_ok_and(|m| m.is_file()))
+        .filter(|e| {
+            e.file_type().is_ok_and(|ft| {
+                ft.is_file() || (ft.is_symlink() && e.metadata().is_ok_and(|m| m.is_file()))
+            })
+        })
         .filter_map(|e| e.file_name().to_str().map(ToOwned::to_owned))
         .collect();
 
@@ -138,7 +156,11 @@ pub fn discover_neighboring_media(media_path: &Path) -> Vec<PathBuf> {
 
     let mut files: Vec<PathBuf> = entries
         .flatten()
-        .filter(|e| e.metadata().is_ok_and(|m| m.is_file()))
+        .filter(|e| {
+            e.file_type().is_ok_and(|ft| {
+                ft.is_file() || (ft.is_symlink() && e.metadata().is_ok_and(|m| m.is_file()))
+            })
+        })
         .map(|e| e.path())
         .filter(|p| {
             let kind = media_kind_for_path(p);
@@ -150,10 +172,10 @@ pub fn discover_neighboring_media(media_path: &Path) -> Vec<PathBuf> {
         })
         .collect();
 
-    files.sort_by(|a, b| {
-        a.file_name()
+    files.sort_by_cached_key(|p| {
+        p.file_name()
             .map(|s| s.to_string_lossy().to_lowercase())
-            .cmp(&b.file_name().map(|s| s.to_string_lossy().to_lowercase()))
+            .unwrap_or_default()
     });
     files
 }

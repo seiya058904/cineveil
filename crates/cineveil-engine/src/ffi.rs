@@ -361,19 +361,27 @@ impl MpvContext {
     pub fn set_option_string(&self, name: &str, value: &str) -> Result<(), FfiError> {
         let c_name = CString::new(name).map_err(|_| FfiError::InteriorNul)?;
         let c_val = CString::new(value).map_err(|_| FfiError::InteriorNul)?;
+        self.set_option_cstr(&c_name, &c_val)
+    }
+
+    pub fn set_option_cstr(&self, name: &CStr, value: &CStr) -> Result<(), FfiError> {
         // SAFETY: Both C strings are valid NUL-terminated pointers for the duration of the call.
         let rc =
-            unsafe { (self.api.set_option_string)(self.handle, c_name.as_ptr(), c_val.as_ptr()) };
+            unsafe { (self.api.set_option_string)(self.handle, name.as_ptr(), value.as_ptr()) };
         self.api.check(rc)
     }
 
-    pub fn set_option_i64(&self, name: &str, mut value: i64) -> Result<(), FfiError> {
+    pub fn set_option_i64(&self, name: &str, value: i64) -> Result<(), FfiError> {
         let c_name = CString::new(name).map_err(|_| FfiError::InteriorNul)?;
+        self.set_option_i64_cstr(&c_name, value)
+    }
+
+    pub fn set_option_i64_cstr(&self, name: &CStr, mut value: i64) -> Result<(), FfiError> {
         // SAFETY: `&mut value` points to valid `i64` matching `MPV_FORMAT_INT64`.
         let rc = unsafe {
             (self.api.set_option)(
                 self.handle,
-                c_name.as_ptr(),
+                name.as_ptr(),
                 MPV_FORMAT_INT64,
                 (&mut value as *mut i64).cast::<c_void>(),
             )
@@ -415,20 +423,28 @@ impl MpvContext {
     pub fn set_property_string(&self, name: &str, value: &str) -> Result<(), FfiError> {
         let c_name = CString::new(name).map_err(|_| FfiError::InteriorNul)?;
         let c_val = CString::new(value).map_err(|_| FfiError::InteriorNul)?;
+        self.set_property_cstr(&c_name, &c_val)
+    }
+
+    pub fn set_property_cstr(&self, name: &CStr, value: &CStr) -> Result<(), FfiError> {
         // SAFETY: Valid NUL-terminated pointers for the duration of the call.
         let rc =
-            unsafe { (self.api.set_property_string)(self.handle, c_name.as_ptr(), c_val.as_ptr()) };
+            unsafe { (self.api.set_property_string)(self.handle, name.as_ptr(), value.as_ptr()) };
         self.api.check(rc)
     }
 
     pub fn set_property_bool(&self, name: &str, value: bool) -> Result<(), FfiError> {
         let c_name = CString::new(name).map_err(|_| FfiError::InteriorNul)?;
+        self.set_property_bool_cstr(&c_name, value)
+    }
+
+    pub fn set_property_bool_cstr(&self, name: &CStr, value: bool) -> Result<(), FfiError> {
         let mut flag: c_int = i32::from(value);
         // SAFETY: `&mut flag` matches `MPV_FORMAT_FLAG` (`c_int`).
         let rc = unsafe {
             (self.api.set_property)(
                 self.handle,
-                c_name.as_ptr(),
+                name.as_ptr(),
                 MPV_FORMAT_FLAG,
                 (&mut flag as *mut c_int).cast::<c_void>(),
             )
@@ -436,13 +452,17 @@ impl MpvContext {
         self.api.check(rc)
     }
 
-    pub fn set_property_f64(&self, name: &str, mut value: f64) -> Result<(), FfiError> {
+    pub fn set_property_f64(&self, name: &str, value: f64) -> Result<(), FfiError> {
         let c_name = CString::new(name).map_err(|_| FfiError::InteriorNul)?;
+        self.set_property_f64_cstr(&c_name, value)
+    }
+
+    pub fn set_property_f64_cstr(&self, name: &CStr, mut value: f64) -> Result<(), FfiError> {
         // SAFETY: `&mut value` matches `MPV_FORMAT_DOUBLE`.
         let rc = unsafe {
             (self.api.set_property)(
                 self.handle,
-                c_name.as_ptr(),
+                name.as_ptr(),
                 MPV_FORMAT_DOUBLE,
                 (&mut value as *mut f64).cast::<c_void>(),
             )
@@ -450,13 +470,17 @@ impl MpvContext {
         self.api.check(rc)
     }
 
-    pub fn set_property_i64(&self, name: &str, mut value: i64) -> Result<(), FfiError> {
+    pub fn set_property_i64(&self, name: &str, value: i64) -> Result<(), FfiError> {
         let c_name = CString::new(name).map_err(|_| FfiError::InteriorNul)?;
+        self.set_property_i64_cstr(&c_name, value)
+    }
+
+    pub fn set_property_i64_cstr(&self, name: &CStr, mut value: i64) -> Result<(), FfiError> {
         // SAFETY: `&mut value` matches `MPV_FORMAT_INT64`.
         let rc = unsafe {
             (self.api.set_property)(
                 self.handle,
-                c_name.as_ptr(),
+                name.as_ptr(),
                 MPV_FORMAT_INT64,
                 (&mut value as *mut i64).cast::<c_void>(),
             )
@@ -466,12 +490,16 @@ impl MpvContext {
 
     pub fn get_property_string(&self, name: &str) -> Result<String, FfiError> {
         let c_name = CString::new(name).map_err(|_| FfiError::InteriorNul)?;
+        self.get_property_string_cstr(&c_name)
+    }
+
+    pub fn get_property_string_cstr(&self, name: &CStr) -> Result<String, FfiError> {
         // SAFETY: Returns newly allocated mpv string or NULL; freed unconditionally via `mpv_free`.
-        let ptr = unsafe { (self.api.get_property_string)(self.handle, c_name.as_ptr()) };
+        let ptr = unsafe { (self.api.get_property_string)(self.handle, name.as_ptr()) };
         if ptr.is_null() {
             return Err(FfiError::Mpv {
                 code: -10,
-                message: format!("property `{name}` unavailable"),
+                message: format!("property `{}` unavailable", name.to_string_lossy()),
             });
         }
         // SAFETY: Non-null NUL-terminated UTF-8 pointer owned until `mpv_free`.
@@ -485,12 +513,16 @@ impl MpvContext {
 
     pub fn get_property_f64(&self, name: &str) -> Result<f64, FfiError> {
         let c_name = CString::new(name).map_err(|_| FfiError::InteriorNul)?;
+        self.get_property_f64_cstr(&c_name)
+    }
+
+    pub fn get_property_f64_cstr(&self, name: &CStr) -> Result<f64, FfiError> {
         let mut out: c_double = 0.0;
         // SAFETY: `&mut out` matches `MPV_FORMAT_DOUBLE`.
         let rc = unsafe {
             (self.api.get_property)(
                 self.handle,
-                c_name.as_ptr(),
+                name.as_ptr(),
                 MPV_FORMAT_DOUBLE,
                 (&mut out as *mut c_double).cast::<c_void>(),
             )
@@ -501,12 +533,16 @@ impl MpvContext {
 
     pub fn get_property_i64(&self, name: &str) -> Result<i64, FfiError> {
         let c_name = CString::new(name).map_err(|_| FfiError::InteriorNul)?;
+        self.get_property_i64_cstr(&c_name)
+    }
+
+    pub fn get_property_i64_cstr(&self, name: &CStr) -> Result<i64, FfiError> {
         let mut out: i64 = 0;
         // SAFETY: `&mut out` matches `MPV_FORMAT_INT64`.
         let rc = unsafe {
             (self.api.get_property)(
                 self.handle,
-                c_name.as_ptr(),
+                name.as_ptr(),
                 MPV_FORMAT_INT64,
                 (&mut out as *mut i64).cast::<c_void>(),
             )
@@ -517,12 +553,16 @@ impl MpvContext {
 
     pub fn get_property_bool(&self, name: &str) -> Result<bool, FfiError> {
         let c_name = CString::new(name).map_err(|_| FfiError::InteriorNul)?;
+        self.get_property_bool_cstr(&c_name)
+    }
+
+    pub fn get_property_bool_cstr(&self, name: &CStr) -> Result<bool, FfiError> {
         let mut out: c_int = 0;
         // SAFETY: `&mut out` matches `MPV_FORMAT_FLAG`.
         let rc = unsafe {
             (self.api.get_property)(
                 self.handle,
-                c_name.as_ptr(),
+                name.as_ptr(),
                 MPV_FORMAT_FLAG,
                 (&mut out as *mut c_int).cast::<c_void>(),
             )
@@ -538,9 +578,18 @@ impl MpvContext {
         format: c_int,
     ) -> Result<(), FfiError> {
         let c_name = CString::new(name).map_err(|_| FfiError::InteriorNul)?;
+        self.observe_property_cstr(userdata, &c_name, format)
+    }
+
+    pub fn observe_property_cstr(
+        &self,
+        userdata: u64,
+        name: &CStr,
+        format: c_int,
+    ) -> Result<(), FfiError> {
         // SAFETY: Valid handle and NUL-terminated property name.
         let rc =
-            unsafe { (self.api.observe_property)(self.handle, userdata, c_name.as_ptr(), format) };
+            unsafe { (self.api.observe_property)(self.handle, userdata, name.as_ptr(), format) };
         self.api.check(rc)
     }
 
@@ -573,6 +622,7 @@ impl MpvContext {
             MPV_EVENT_END_FILE => {
                 if ev.data.is_null() {
                     RawEvent::EndFile {
+                        entry_id: 0,
                         reason: MPV_END_FILE_REASON_STOP,
                         error_code: 0,
                         error_message: String::new(),
@@ -586,6 +636,7 @@ impl MpvContext {
                         String::new()
                     };
                     RawEvent::EndFile {
+                        entry_id: ef.playlist_entry_id,
                         reason: ef.reason,
                         error_code: ef.error,
                         error_message,
@@ -638,13 +689,6 @@ impl MpvContext {
                 } else {
                     // SAFETY: `MPV_EVENT_PROPERTY_CHANGE` data is `mpv_event_property*`.
                     let prop = unsafe { &*ev.data.cast::<MpvEventPropertyRaw>() };
-                    let name = if prop.name.is_null() {
-                        String::new()
-                    } else {
-                        unsafe { CStr::from_ptr(prop.name) }
-                            .to_string_lossy()
-                            .into_owned()
-                    };
                     let value = if prop.data.is_null() {
                         PropertyValue::None
                     } else {
@@ -676,7 +720,6 @@ impl MpvContext {
                     };
                     RawEvent::PropertyChange {
                         userdata: ev.reply_userdata,
-                        name,
                         value,
                     }
                 }
@@ -714,6 +757,7 @@ pub enum RawEvent {
     },
     FileLoaded,
     EndFile {
+        entry_id: i64,
         reason: i32,
         error_code: i32,
         error_message: String,
@@ -730,7 +774,6 @@ pub enum RawEvent {
     },
     PropertyChange {
         userdata: u64,
-        name: String,
         value: PropertyValue,
     },
     Other(i32),

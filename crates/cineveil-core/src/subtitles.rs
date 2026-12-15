@@ -3,8 +3,6 @@
 
 use std::path::Path;
 
-use regex::RegexBuilder;
-
 use crate::MediaTrack;
 use crate::media::is_supported_subtitle;
 
@@ -43,22 +41,17 @@ pub fn match_subtitle_file_names(
         return Vec::new();
     }
 
-    let escaped: Vec<String> = tokens.iter().map(|t| regex::escape(t)).collect();
-    let strict_pattern = format!("^{}.*$", escaped.join(".*"));
+    let lower_tokens: Vec<String> = tokens.iter().map(|t| t.to_lowercase()).collect();
 
-    let mut matches = filter_candidates(candidate_file_names, &strict_pattern);
-    if matches.is_empty() && escaped.len() > 1 {
-        let take_n = (escaped.len() - 1).min(3);
-        let fallback_pattern = format!("^{}.*$", escaped[..take_n].join(".*"));
-        matches = filter_candidates(candidate_file_names, &fallback_pattern);
+    let mut matches = filter_candidates(candidate_file_names, &lower_tokens);
+    if matches.is_empty() && lower_tokens.len() > 1 {
+        let take_n = (lower_tokens.len() - 1).min(3);
+        matches = filter_candidates(candidate_file_names, &lower_tokens[..take_n]);
     }
     matches
 }
 
-fn filter_candidates(candidates: &[String], pattern: &str) -> Vec<String> {
-    let Ok(re) = RegexBuilder::new(pattern).case_insensitive(true).build() else {
-        return Vec::new();
-    };
+fn filter_candidates(candidates: &[String], lower_tokens: &[String]) -> Vec<String> {
     candidates
         .iter()
         .filter(|name| {
@@ -66,10 +59,28 @@ fn filter_candidates(candidates: &[String], pattern: &str) -> Vec<String> {
                 .extension()
                 .and_then(|e| e.to_str())
                 .unwrap_or_default();
-            is_supported_subtitle(ext) && re.is_match(name)
+            is_supported_subtitle(ext) && matches_ordered_tokens(name, lower_tokens)
         })
         .cloned()
         .collect()
+}
+
+/// Exact literal, Unicode case-folded equivalent of `^t1.*t2.*...$` without regex compilation.
+fn matches_ordered_tokens(candidate: &str, lower_tokens: &[String]) -> bool {
+    let Some((first, rest)) = lower_tokens.split_first() else {
+        return false;
+    };
+    let cand_lower = candidate.to_lowercase();
+    let Some(mut tail) = cand_lower.strip_prefix(first.as_str()) else {
+        return false;
+    };
+    for tok in rest {
+        let Some(pos) = tail.find(tok.as_str()) else {
+            return false;
+        };
+        tail = &tail[pos + tok.len()..];
+    }
+    true
 }
 
 /// Select the preferred subtitle track index given a comma-separated preference list
@@ -179,5 +190,23 @@ mod tests {
         assert_eq!(find_preferred_subtitle_index(&multi, "es,en"), Some(1));
         assert_eq!(find_preferred_subtitle_index(&multi, "de,English"), Some(2));
         assert_eq!(find_preferred_subtitle_index(&multi, "ko"), None);
+    }
+
+    #[test]
+    fn ordered_token_matcher_handles_case_folding_order_and_non_subtitles() {
+        let candidates = vec![
+            "2008.Iron.Man.en.srt".to_owned(), // reversed order -> should not strict-match
+            "IRON_MAN_2008.ZH-HANT.ASS".to_owned(),
+            "iron.man.2008.nfo".to_owned(), // non-subtitle extension
+            "Iron.Man.2008.Director.Cut.vtt".to_owned(),
+        ];
+        let matches = match_subtitle_file_names("Iron.Man.2008.mkv", &candidates);
+        assert_eq!(
+            matches,
+            vec![
+                "IRON_MAN_2008.ZH-HANT.ASS",
+                "Iron.Man.2008.Director.Cut.vtt"
+            ]
+        );
     }
 }

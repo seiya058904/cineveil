@@ -2,19 +2,32 @@
 
 pub mod ffi;
 
+use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 
 use cineveil_core::controller::{BackendEvent, PlaybackBackend};
 use cineveil_core::{MediaTrack, PlaybackState, RawChapter, SessionGeneration, TrackKind};
 use ffi::{
     FfiError, LibMpvApi, MPV_END_FILE_REASON_EOF, MPV_END_FILE_REASON_ERROR, MPV_FORMAT_DOUBLE,
-    MPV_FORMAT_FLAG, MPV_FORMAT_INT64, MPV_FORMAT_STRING, MpvContext, PropertyValue, RawEvent,
+    MPV_FORMAT_FLAG, MPV_FORMAT_STRING, MpvContext, PropertyValue, RawEvent,
 };
 use serde::{Deserialize, Serialize};
 use tracing::{debug, info, warn};
+
+const PROP_TIME_POS: u64 = 1;
+const PROP_DURATION: u64 = 2;
+const PROP_PAUSE: u64 = 3;
+const PROP_PAUSED_FOR_CACHE: u64 = 4;
+const PROP_SEEKABLE: u64 = 6;
+const PROP_VOLUME: u64 = 7;
+const PROP_MUTE: u64 = 8;
+const PROP_SPEED: u64 = 9;
+const PROP_EOF_REACHED: u64 = 10;
+const PROP_TRACK_LIST: u64 = 11;
+const PROP_CHAPTER_LIST: u64 = 12;
 
 /// Configuration for creating a `libmpv` engine instance.
 #[derive(Debug, Clone)]
@@ -34,6 +47,8 @@ pub struct EngineConfig {
     pub target_colorspace_hint: bool,
     /// Disable audio output (useful for automated headless tests).
     pub mute_audio_device: bool,
+    /// Optional directory for persistent `libmpv` GPU shader cache (keeps portable installs self-contained).
+    pub shader_cache_dir: Option<PathBuf>,
 }
 
 impl Default for EngineConfig {
@@ -46,6 +61,7 @@ impl Default for EngineConfig {
             hwdec: "auto-safe".to_owned(),
             target_colorspace_hint: true,
             mute_audio_device: false,
+            shader_cache_dir: None,
         }
     }
 }
@@ -154,10 +170,48 @@ pub enum EngineError {
     InvalidArgument(String),
 }
 
+/// Bounded mapping from libmpv `playlist_entry_id` to `SessionGeneration` so draining events
+/// from a superseded file are never mis-tagged with a newly opened session's generation.
+type EntryGenMap = Arc<Mutex<VecDeque<(i64, SessionGeneration)>>>;
+
+fn record_entry_generation(map: &EntryGenMap, entry_id: i64, gen_id: SessionGeneration) {
+    if entry_id <= 0 {
+        return;
+    }
+    let mut guard = map
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if guard.len() >= 32 {
+        guard.pop_front();
+    }
+    guard.push_back((entry_id, gen_id));
+}
+
+fn lookup_entry_generation(map: &EntryGenMap, entry_id: i64) -> Option<SessionGeneration> {
+    if entry_id <= 0 {
+        return None;
+    }
+    let guard = map
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    guard
+        .iter()
+        .rev()
+        .find_map(|&(eid, g)| (eid == entry_id).then_some(g))
+}
+
+#[derive(Clone)]
+struct StaticEngineInfo {
+    mpv_version: String,
+    ffmpeg_version: String,
+}
+
 /// Thread-safe handle to a running `libmpv` instance with dedicated single-consumer event pump.
 pub struct MpvEngine {
     ctx: Arc<MpvContext>,
     generation: Arc<AtomicU64>,
+    entry_generations: EntryGenMap,
+    static_info: Arc<StaticEngineInfo>,
     running: Arc<AtomicBool>,
     event_thread: Option<JoinHandle<()>>,
     active_vo_config: String,
@@ -208,37 +262,59 @@ impl MpvEngine {
                 Err(err) => return Err(EngineError::Ffi(err)),
             };
 
-        // Observe core properties once initialized.
-        let _ = ctx.observe_property(1, "time-pos", MPV_FORMAT_DOUBLE);
-        let _ = ctx.observe_property(2, "duration", MPV_FORMAT_DOUBLE);
-        let _ = ctx.observe_property(3, "pause", MPV_FORMAT_FLAG);
-        let _ = ctx.observe_property(4, "paused-for-cache", MPV_FORMAT_FLAG);
-        let _ = ctx.observe_property(5, "cache-buffering-state", MPV_FORMAT_INT64);
-        let _ = ctx.observe_property(6, "seekable", MPV_FORMAT_FLAG);
-        let _ = ctx.observe_property(7, "volume", MPV_FORMAT_DOUBLE);
-        let _ = ctx.observe_property(8, "mute", MPV_FORMAT_FLAG);
-        let _ = ctx.observe_property(9, "speed", MPV_FORMAT_DOUBLE);
-        let _ = ctx.observe_property(10, "eof-reached", MPV_FORMAT_FLAG);
-        let _ = ctx.observe_property(11, "track-list", MPV_FORMAT_STRING);
-        let _ = ctx.observe_property(12, "chapter-list", MPV_FORMAT_STRING);
+        let static_info = Arc::new(StaticEngineInfo {
+            mpv_version: ctx
+                .get_property_string_cstr(c"mpv-version")
+                .unwrap_or_default(),
+            ffmpeg_version: ctx
+                .get_property_string_cstr(c"ffmpeg-version")
+                .unwrap_or_default(),
+        });
+
+        // Observe core properties once initialized using stable numeric userdata IDs
+        // so the event loop dispatches without per-event property-name String allocations.
+        let _ = ctx.observe_property_cstr(PROP_TIME_POS, c"time-pos", MPV_FORMAT_DOUBLE);
+        let _ = ctx.observe_property_cstr(PROP_DURATION, c"duration", MPV_FORMAT_DOUBLE);
+        let _ = ctx.observe_property_cstr(PROP_PAUSE, c"pause", MPV_FORMAT_FLAG);
+        let _ =
+            ctx.observe_property_cstr(PROP_PAUSED_FOR_CACHE, c"paused-for-cache", MPV_FORMAT_FLAG);
+        let _ = ctx.observe_property_cstr(PROP_SEEKABLE, c"seekable", MPV_FORMAT_FLAG);
+        let _ = ctx.observe_property_cstr(PROP_VOLUME, c"volume", MPV_FORMAT_DOUBLE);
+        let _ = ctx.observe_property_cstr(PROP_MUTE, c"mute", MPV_FORMAT_FLAG);
+        let _ = ctx.observe_property_cstr(PROP_SPEED, c"speed", MPV_FORMAT_DOUBLE);
+        let _ = ctx.observe_property_cstr(PROP_EOF_REACHED, c"eof-reached", MPV_FORMAT_FLAG);
+        let _ = ctx.observe_property_cstr(PROP_TRACK_LIST, c"track-list", MPV_FORMAT_STRING);
+        let _ = ctx.observe_property_cstr(PROP_CHAPTER_LIST, c"chapter-list", MPV_FORMAT_STRING);
 
         let generation = Arc::new(AtomicU64::new(0));
+        let entry_generations: EntryGenMap = Arc::new(Mutex::new(VecDeque::with_capacity(32)));
         let running = Arc::new(AtomicBool::new(true));
 
         let pump_ctx = Arc::clone(&ctx);
         let pump_gen = Arc::clone(&generation);
+        let pump_entries = Arc::clone(&entry_generations);
+        let pump_static = Arc::clone(&static_info);
         let pump_running = Arc::clone(&running);
 
         let event_thread = thread::Builder::new()
             .name("cineveil-mpv-events".to_owned())
             .spawn(move || {
-                Self::event_loop(pump_ctx, pump_gen, pump_running, on_event);
+                Self::event_loop(
+                    pump_ctx,
+                    pump_gen,
+                    pump_entries,
+                    pump_static,
+                    pump_running,
+                    on_event,
+                );
             })
             .expect("failed to spawn mpv event thread");
 
         Ok(Self {
             ctx,
             generation,
+            entry_generations,
+            static_info,
             running,
             event_thread: Some(event_thread),
             active_vo_config,
@@ -253,39 +329,45 @@ impl MpvEngine {
         let ctx = MpvContext::create(api)?;
 
         // Disable mpv's built-in OSD/OSC/input bindings so Cineveil owns UX completely.
-        ctx.set_option_string("osc", "no")?;
-        ctx.set_option_string("osd-level", "0")?;
-        ctx.set_option_string("input-default-bindings", "no")?;
-        ctx.set_option_string("input-vo-keyboard", "no")?;
-        ctx.set_option_string("input-cursor", "no")?;
-        ctx.set_option_string("idle", "yes")?;
-        ctx.set_option_string("keep-open", "yes")?;
-        ctx.set_option_string("config", "no")?;
-        ctx.set_option_string("load-scripts", "no")?;
-        ctx.set_option_string("ytdl", "no")?;
+        ctx.set_option_cstr(c"osc", c"no")?;
+        ctx.set_option_cstr(c"osd-level", c"0")?;
+        ctx.set_option_cstr(c"input-default-bindings", c"no")?;
+        ctx.set_option_cstr(c"input-vo-keyboard", c"no")?;
+        ctx.set_option_cstr(c"input-cursor", c"no")?;
+        ctx.set_option_cstr(c"idle", c"yes")?;
+        ctx.set_option_cstr(c"keep-open", c"yes")?;
+        ctx.set_option_cstr(c"config", c"no")?;
+        ctx.set_option_cstr(c"load-scripts", c"no")?;
+        ctx.set_option_cstr(c"ytdl", c"no")?;
 
         // Rendering & hardware decode
         ctx.set_option_string("vo", vo)?;
         if let Some(hwnd) = config.window_handle {
-            ctx.set_option_i64("wid", hwnd as i64)?;
+            ctx.set_option_i64_cstr(c"wid", hwnd as i64)?;
             ctx.set_option_string("gpu-api", &config.gpu_api)?;
             ctx.set_option_string("hwdec", &config.hwdec)?;
             // Background color matches Cineveil's deep neutral dark cinema canvas.
-            let _ = ctx.set_option_string("background-color", "#0b0f13");
-            if config.target_colorspace_hint {
-                let _ = ctx.set_option_string("target-colorspace-hint", "yes");
+            let _ = ctx.set_option_cstr(c"background-color", c"#0b0f13");
+            if let Some(ref cache_dir) = config.shader_cache_dir
+                && std::fs::create_dir_all(cache_dir).is_ok()
+            {
+                let _ = ctx.set_option_cstr(c"gpu-shader-cache", c"yes");
+                let _ = ctx.set_option_string("gpu-shader-cache-dir", &cache_dir.to_string_lossy());
             }
-            let _ = ctx.set_option_string("tone-mapping", "bt.2390");
-            let _ = ctx.set_option_string("sub-auto", "no"); // Cineveil owns subtitle discovery
-            let _ = ctx.set_option_string("sub-font", "Segoe UI");
-            let _ = ctx.set_option_string("sub-margin-y", "68");
+            if config.target_colorspace_hint {
+                let _ = ctx.set_option_cstr(c"target-colorspace-hint", c"yes");
+            }
+            let _ = ctx.set_option_cstr(c"tone-mapping", c"bt.2390");
+            let _ = ctx.set_option_cstr(c"sub-auto", c"no"); // Cineveil owns subtitle discovery
+            let _ = ctx.set_option_cstr(c"sub-font", c"Segoe UI");
+            let _ = ctx.set_option_cstr(c"sub-margin-y", c"68");
         } else {
             // Headless probe mode: still decode frames so hwdec / codec / track / seek paths are exercised.
             let _ = ctx.set_option_string("hwdec", &config.hwdec);
         }
 
         if config.mute_audio_device {
-            let _ = ctx.set_option_string("ao", "null");
+            let _ = ctx.set_option_cstr(c"ao", c"null");
         }
 
         let _ = ctx.request_log_messages("warn");
@@ -296,6 +378,8 @@ impl MpvEngine {
     fn event_loop<F>(
         ctx: Arc<MpvContext>,
         generation: Arc<AtomicU64>,
+        entry_generations: EntryGenMap,
+        static_info: Arc<StaticEngineInfo>,
         running: Arc<AtomicBool>,
         on_event: F,
     ) where
@@ -306,42 +390,61 @@ impl MpvEngine {
         let mut cached_volume = 100.0_f64;
         let mut cached_muted = false;
         let mut active_entry_id: i64 = -1;
+        let mut active_gen = SessionGeneration(generation.load(Ordering::Acquire));
+        let mut last_tracks_json = String::new();
+        let mut last_chapters_json = String::new();
 
         while running.load(Ordering::Acquire) {
-            let ev = ctx.wait_event(0.25);
-            let cur_gen = SessionGeneration(generation.load(Ordering::Acquire));
+            // Infinite wait (-1.0) eliminates idle/paused polling wakeups completely;
+            // `Drop` triggers immediate return via `ctx.command(["quit"])` + `ctx.wakeup()`.
+            let ev = ctx.wait_event(-1.0);
+            if !running.load(Ordering::Acquire) {
+                break;
+            }
 
             match ev {
                 RawEvent::None => {}
                 RawEvent::Shutdown => break,
                 RawEvent::StartFile { entry_id } => {
                     active_entry_id = entry_id;
+                    active_gen = lookup_entry_generation(&entry_generations, entry_id)
+                        .unwrap_or_else(|| SessionGeneration(generation.load(Ordering::Acquire)));
                     last_duration_ms = -1;
                     last_pos_ms = -1;
+                    last_tracks_json.clear();
+                    last_chapters_json.clear();
                     on_event(EngineEvent::StateChanged {
-                        generation: cur_gen,
+                        generation: active_gen,
                         state: PlaybackState::Opening,
                     });
                 }
                 RawEvent::FileLoaded => {
                     on_event(EngineEvent::MediaLoaded {
-                        generation: cur_gen,
+                        generation: active_gen,
                     });
-                    if let Ok(tracks) = Self::query_tracks_inner(&ctx) {
+                    if let Ok(json) = ctx.get_property_string_cstr(c"track-list")
+                        && json != last_tracks_json
+                    {
+                        let tracks = Self::parse_tracks_json(&json);
+                        last_tracks_json = json;
                         on_event(EngineEvent::TracksChanged {
-                            generation: cur_gen,
+                            generation: active_gen,
                             tracks,
                         });
                     }
-                    if let Ok(chapters) = Self::query_chapters_inner(&ctx) {
+                    if let Ok(json) = ctx.get_property_string_cstr(c"chapter-list")
+                        && json != last_chapters_json
+                    {
+                        let chapters = Self::parse_chapters_json(&json);
+                        last_chapters_json = json;
                         on_event(EngineEvent::ChaptersChanged {
-                            generation: cur_gen,
+                            generation: active_gen,
                             chapters,
                         });
                     }
-                    let paused = ctx.get_property_bool("pause").unwrap_or(false);
+                    let paused = ctx.get_property_bool_cstr(c"pause").unwrap_or(false);
                     on_event(EngineEvent::StateChanged {
-                        generation: cur_gen,
+                        generation: active_gen,
                         state: if paused {
                             PlaybackState::Paused
                         } else {
@@ -350,42 +453,52 @@ impl MpvEngine {
                     });
                 }
                 RawEvent::VideoReconfig => {
-                    let telemetry = Box::new(Self::collect_telemetry_inner(&ctx));
+                    let telemetry = Box::new(Self::collect_telemetry_inner(&ctx, &static_info));
                     on_event(EngineEvent::VideoReconfig {
-                        generation: cur_gen,
+                        generation: active_gen,
                         telemetry,
                     });
                 }
                 RawEvent::PlaybackRestart => {
                     let pos_ms = ctx
-                        .get_property_f64("time-pos")
+                        .get_property_f64_cstr(c"time-pos")
                         .map(|s| (s * 1000.0).round() as i64)
                         .unwrap_or(0)
                         .max(0);
                     on_event(EngineEvent::SeekCompleted {
-                        generation: cur_gen,
+                        generation: active_gen,
                         position_ms: pos_ms,
                     });
                 }
                 RawEvent::EndFile {
+                    entry_id,
                     reason,
                     error_code,
                     error_message,
                 } => {
-                    debug!(reason, error_code, %error_message, active_entry_id, "mpv end-file");
+                    let end_gen =
+                        lookup_entry_generation(&entry_generations, entry_id).unwrap_or(active_gen);
+                    debug!(
+                        reason,
+                        error_code,
+                        %error_message,
+                        entry_id,
+                        active_entry_id,
+                        "mpv end-file"
+                    );
                     match reason {
                         MPV_END_FILE_REASON_EOF => {
                             on_event(EngineEvent::StateChanged {
-                                generation: cur_gen,
+                                generation: end_gen,
                                 state: PlaybackState::Ended,
                             });
                             on_event(EngineEvent::MediaEnded {
-                                generation: cur_gen,
+                                generation: end_gen,
                             });
                         }
                         MPV_END_FILE_REASON_ERROR => {
                             on_event(EngineEvent::MediaFailed {
-                                generation: cur_gen,
+                                generation: end_gen,
                                 code: error_code,
                                 message: if error_message.is_empty() {
                                     "Playback failed".to_owned()
@@ -397,33 +510,33 @@ impl MpvEngine {
                         _ => {}
                     }
                 }
-                RawEvent::PropertyChange { name, value, .. } => match (name.as_str(), value) {
-                    ("time-pos", PropertyValue::Float(secs)) if secs.is_finite() => {
+                RawEvent::PropertyChange { userdata, value } => match (userdata, value) {
+                    (PROP_TIME_POS, PropertyValue::Float(secs)) if secs.is_finite() => {
                         let ms = (secs * 1000.0).round() as i64;
                         if (ms - last_pos_ms).abs() >= 40 || ms == 0 {
                             last_pos_ms = ms;
                             on_event(EngineEvent::PositionChanged {
-                                generation: cur_gen,
+                                generation: active_gen,
                                 position_ms: ms.max(0),
                             });
                         }
                     }
-                    ("duration", PropertyValue::Float(secs)) if secs.is_finite() => {
+                    (PROP_DURATION, PropertyValue::Float(secs)) if secs.is_finite() => {
                         let ms = (secs * 1000.0).round().max(0.0) as i64;
                         // Screenbox contract PLAYBACK-STATE-001: ignore <=50ms duration jitter
                         if last_duration_ms < 0 || (ms - last_duration_ms).abs() > 50 {
                             last_duration_ms = ms;
                             on_event(EngineEvent::DurationChanged {
-                                generation: cur_gen,
+                                generation: active_gen,
                                 duration_ms: ms,
                             });
                         }
                     }
-                    ("pause", PropertyValue::Bool(paused)) => {
-                        let idle = ctx.get_property_bool("idle-active").unwrap_or(false);
+                    (PROP_PAUSE, PropertyValue::Bool(paused)) => {
+                        let idle = ctx.get_property_bool_cstr(c"idle-active").unwrap_or(false);
                         if !idle {
                             on_event(EngineEvent::StateChanged {
-                                generation: cur_gen,
+                                generation: active_gen,
                                 state: if paused {
                                     PlaybackState::Paused
                                 } else {
@@ -432,62 +545,66 @@ impl MpvEngine {
                             });
                         }
                     }
-                    ("paused-for-cache", PropertyValue::Bool(buffering)) => {
-                        let percent = ctx.get_property_i64("cache-buffering-state").unwrap_or(0);
+                    (PROP_PAUSED_FOR_CACHE, PropertyValue::Bool(buffering)) => {
+                        let percent = ctx
+                            .get_property_i64_cstr(c"cache-buffering-state")
+                            .unwrap_or(0);
                         on_event(EngineEvent::BufferingChanged {
-                            generation: cur_gen,
+                            generation: active_gen,
                             buffering,
                             percent,
                         });
                     }
-                    ("seekable", PropertyValue::Bool(seekable)) => {
+                    (PROP_SEEKABLE, PropertyValue::Bool(seekable)) => {
                         on_event(EngineEvent::SeekableChanged {
-                            generation: cur_gen,
+                            generation: active_gen,
                             seekable,
                         });
                     }
-                    ("volume", PropertyValue::Float(vol)) => {
+                    (PROP_VOLUME, PropertyValue::Float(vol)) => {
                         cached_volume = vol;
                         on_event(EngineEvent::VolumeChanged {
                             volume: cached_volume,
                             muted: cached_muted,
                         });
                     }
-                    ("mute", PropertyValue::Bool(muted)) => {
+                    (PROP_MUTE, PropertyValue::Bool(muted)) => {
                         cached_muted = muted;
                         on_event(EngineEvent::VolumeChanged {
                             volume: cached_volume,
                             muted: cached_muted,
                         });
                     }
-                    ("speed", PropertyValue::Float(speed)) => {
+                    (PROP_SPEED, PropertyValue::Float(speed)) => {
                         on_event(EngineEvent::SpeedChanged { speed });
                     }
-                    ("eof-reached", PropertyValue::Bool(true)) => {
+                    (PROP_EOF_REACHED, PropertyValue::Bool(true)) => {
                         // With `keep-open=yes`, libmpv sets eof-reached=yes instead of unloading!
                         on_event(EngineEvent::StateChanged {
-                            generation: cur_gen,
+                            generation: active_gen,
                             state: PlaybackState::Ended,
                         });
                         on_event(EngineEvent::MediaEnded {
-                            generation: cur_gen,
+                            generation: active_gen,
                         });
                     }
-                    ("track-list", _) => {
-                        if let Ok(tracks) = Self::query_tracks_inner(&ctx) {
-                            on_event(EngineEvent::TracksChanged {
-                                generation: cur_gen,
-                                tracks,
-                            });
-                        }
+                    (PROP_TRACK_LIST, PropertyValue::String(json)) if json != last_tracks_json => {
+                        let tracks = Self::parse_tracks_json(&json);
+                        last_tracks_json = json;
+                        on_event(EngineEvent::TracksChanged {
+                            generation: active_gen,
+                            tracks,
+                        });
                     }
-                    ("chapter-list", _) => {
-                        if let Ok(chapters) = Self::query_chapters_inner(&ctx) {
-                            on_event(EngineEvent::ChaptersChanged {
-                                generation: cur_gen,
-                                chapters,
-                            });
-                        }
+                    (PROP_CHAPTER_LIST, PropertyValue::String(json))
+                        if json != last_chapters_json =>
+                    {
+                        let chapters = Self::parse_chapters_json(&json);
+                        last_chapters_json = json;
+                        on_event(EngineEvent::ChaptersChanged {
+                            generation: active_gen,
+                            chapters,
+                        });
                     }
                     _ => {}
                 },
@@ -536,26 +653,33 @@ impl MpvEngine {
             .fetch_add(1, Ordering::AcqRel)
             .wrapping_add(1);
         let session_gen = SessionGeneration(next);
-        self.ctx.set_property_bool("pause", start_paused)?;
+        self.ctx.set_property_bool_cstr(c"pause", start_paused)?;
         self.ctx.command(&["loadfile", location, "replace"])?;
+        if let Ok(entry_id) = self.ctx.get_property_i64_cstr(c"playlist/0/id") {
+            record_entry_generation(&self.entry_generations, entry_id, session_gen);
+        }
         Ok(session_gen)
     }
 
     pub fn play(&self) -> Result<(), EngineError> {
-        if self.ctx.get_property_bool("eof-reached").unwrap_or(false) {
+        if self
+            .ctx
+            .get_property_bool_cstr(c"eof-reached")
+            .unwrap_or(false)
+        {
             let _ = self.ctx.command(&["seek", "0", "absolute"]);
         }
-        self.ctx.set_property_bool("pause", false)?;
+        self.ctx.set_property_bool_cstr(c"pause", false)?;
         Ok(())
     }
 
     pub fn pause(&self) -> Result<(), EngineError> {
-        self.ctx.set_property_bool("pause", true)?;
+        self.ctx.set_property_bool_cstr(c"pause", true)?;
         Ok(())
     }
 
     pub fn toggle_pause(&self) -> Result<bool, EngineError> {
-        let paused = self.ctx.get_property_bool("pause").unwrap_or(true);
+        let paused = self.ctx.get_property_bool_cstr(c"pause").unwrap_or(true);
         if paused {
             self.play()?;
             Ok(false)
@@ -691,12 +815,12 @@ impl MpvEngine {
     }
 
     pub fn collect_telemetry(&self) -> VideoTelemetry {
-        Self::collect_telemetry_inner(&self.ctx)
+        Self::collect_telemetry_inner(&self.ctx, &self.static_info)
     }
 
     pub fn position_ms(&self) -> i64 {
         self.ctx
-            .get_property_f64("time-pos")
+            .get_property_f64_cstr(c"time-pos")
             .map(|s| (s * 1000.0).round() as i64)
             .unwrap_or(0)
             .max(0)
@@ -704,13 +828,18 @@ impl MpvEngine {
 
     pub fn duration_ms(&self) -> i64 {
         self.ctx
-            .get_property_f64("duration")
+            .get_property_f64_cstr(c"duration")
             .map(|s| (s * 1000.0).round() as i64)
             .unwrap_or(0)
             .max(0)
     }
 
     fn query_tracks_inner(ctx: &MpvContext) -> Result<Vec<MediaTrack>, FfiError> {
+        let json = ctx.get_property_string_cstr(c"track-list")?;
+        Ok(Self::parse_tracks_json(&json))
+    }
+
+    fn parse_tracks_json(json: &str) -> Vec<MediaTrack> {
         #[derive(Deserialize)]
         struct MpvTrackRaw {
             id: i64,
@@ -730,9 +859,8 @@ impl MpvEngine {
             default: bool,
         }
 
-        let json = ctx.get_property_string("track-list")?;
-        let parsed: Vec<MpvTrackRaw> = serde_json::from_str(&json).unwrap_or_default();
-        let tracks = parsed
+        let parsed: Vec<MpvTrackRaw> = serde_json::from_str(json).unwrap_or_default();
+        parsed
             .into_iter()
             .filter_map(|t| {
                 let kind = match t.kind.as_str() {
@@ -752,11 +880,15 @@ impl MpvEngine {
                     default_track: t.default,
                 })
             })
-            .collect();
-        Ok(tracks)
+            .collect()
     }
 
     fn query_chapters_inner(ctx: &MpvContext) -> Result<Vec<RawChapter>, FfiError> {
+        let json = ctx.get_property_string_cstr(c"chapter-list")?;
+        Ok(Self::parse_chapters_json(&json))
+    }
+
+    fn parse_chapters_json(json: &str) -> Vec<RawChapter> {
         #[derive(Deserialize)]
         struct MpvChapterRaw {
             #[serde(default)]
@@ -764,57 +896,71 @@ impl MpvEngine {
             time: f64,
         }
 
-        let json = ctx.get_property_string("chapter-list")?;
-        let parsed: Vec<MpvChapterRaw> = serde_json::from_str(&json).unwrap_or_default();
-        let chapters = parsed
+        let parsed: Vec<MpvChapterRaw> = serde_json::from_str(json).unwrap_or_default();
+        parsed
             .into_iter()
             .map(|c| RawChapter {
                 start_ms: (c.time * 1000.0).round() as i64,
                 duration_ms: 0,
                 title: c.title.unwrap_or_default(),
             })
-            .collect();
-        Ok(chapters)
+            .collect()
     }
 
-    fn collect_telemetry_inner(ctx: &MpvContext) -> VideoTelemetry {
+    fn collect_telemetry_inner(ctx: &MpvContext, static_info: &StaticEngineInfo) -> VideoTelemetry {
         let primaries = ctx
-            .get_property_string("video-params/primaries")
+            .get_property_string_cstr(c"video-params/primaries")
             .unwrap_or_default();
         let gamma = ctx
-            .get_property_string("video-params/gamma")
+            .get_property_string_cstr(c"video-params/gamma")
             .unwrap_or_default();
-        let sig_peak = ctx.get_property_f64("video-params/sig-peak").unwrap_or(1.0);
+        let sig_peak = ctx
+            .get_property_f64_cstr(c"video-params/sig-peak")
+            .unwrap_or(1.0);
         let is_hdr = matches!(gamma.as_str(), "pq" | "hlg" | "v-log" | "s-log1" | "s-log2")
             || sig_peak > 1.5;
 
+        let raw_pixfmt = ctx
+            .get_property_string_cstr(c"video-params/pixelformat")
+            .unwrap_or_default();
+        let pixel_format = if matches!(raw_pixfmt.as_str(), "d3d11" | "dxva2_vld") {
+            match ctx.get_property_string_cstr(c"video-params/hw-pixelformat") {
+                Ok(hw) if !hw.is_empty() && hw != raw_pixfmt => format!("{hw} ({raw_pixfmt})"),
+                _ => raw_pixfmt,
+            }
+        } else {
+            raw_pixfmt
+        };
+
         VideoTelemetry {
-            mpv_version: ctx.get_property_string("mpv-version").unwrap_or_default(),
-            ffmpeg_version: ctx
-                .get_property_string("ffmpeg-version")
+            mpv_version: static_info.mpv_version.clone(),
+            ffmpeg_version: static_info.ffmpeg_version.clone(),
+            current_vo: ctx
+                .get_property_string_cstr(c"current-vo")
                 .unwrap_or_default(),
-            current_vo: ctx.get_property_string("current-vo").unwrap_or_default(),
             hwdec_current: ctx
-                .get_property_string("hwdec-current")
+                .get_property_string_cstr(c"hwdec-current")
                 .unwrap_or_else(|_| "none".to_owned()),
-            video_codec: ctx.get_property_string("video-codec").unwrap_or_default(),
+            video_codec: ctx
+                .get_property_string_cstr(c"video-codec")
+                .unwrap_or_default(),
             audio_codec: ctx
-                .get_property_string("audio-codec-name")
+                .get_property_string_cstr(c"audio-codec-name")
                 .unwrap_or_default(),
-            width: ctx.get_property_i64("video-params/w").unwrap_or(0),
-            height: ctx.get_property_i64("video-params/h").unwrap_or(0),
-            fps: ctx.get_property_f64("estimated-vf-fps").unwrap_or(0.0),
-            pixel_format: ctx
-                .get_property_string("video-params/pixelformat")
-                .unwrap_or_default(),
+            width: ctx.get_property_i64_cstr(c"video-params/w").unwrap_or(0),
+            height: ctx.get_property_i64_cstr(c"video-params/h").unwrap_or(0),
+            fps: ctx
+                .get_property_f64_cstr(c"estimated-vf-fps")
+                .unwrap_or(0.0),
+            pixel_format,
             primaries,
             gamma,
             sig_peak,
             colormatrix: ctx
-                .get_property_string("video-params/colormatrix")
+                .get_property_string_cstr(c"video-params/colormatrix")
                 .unwrap_or_default(),
             is_hdr,
-            dropped_frames: ctx.get_property_i64("frame-drop-count").unwrap_or(0),
+            dropped_frames: ctx.get_property_i64_cstr(c"frame-drop-count").unwrap_or(0),
         }
     }
 }

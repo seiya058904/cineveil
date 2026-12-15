@@ -11,6 +11,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use rusqlite::{Connection, ErrorCode, OpenFlags, params};
@@ -100,10 +101,20 @@ pub struct LibraryCacheSnapshot {
     pub records: Vec<MediaRecord>,
 }
 
-/// Thread-safe opener handle for `cineveil.db` (WAL mode + `foreign_keys=ON` + `busy_timeout=5s`).
-#[derive(Debug, Clone)]
+/// Thread-safe handle for `cineveil.db` reusing a single configured WAL connection
+/// (`foreign_keys=ON`, `synchronous=NORMAL`, `busy_timeout=5s`, cached prepared statements).
+#[derive(Clone)]
 pub struct CineveilDb {
     db_path: PathBuf,
+    conn: Arc<Mutex<Connection>>,
+}
+
+impl std::fmt::Debug for CineveilDb {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CineveilDb")
+            .field("db_path", &self.db_path)
+            .finish()
+    }
 }
 
 impl CineveilDb {
@@ -119,19 +130,22 @@ impl CineveilDb {
         if let Some(parent) = db_path.parent() {
             std::fs::create_dir_all(parent)?;
         }
-        match Self::ensure_schema(&db_path) {
-            Ok(()) => {}
+        let conn = match Self::ensure_schema(&db_path) {
+            Ok(conn) => conn,
             Err(PersistenceError::Sqlite(ref err)) if is_database_corrupt(err) => {
                 warn!(
                     path = %db_path.display(),
                     error = %err,
                     "SQLite corruption detected; attempting playlist salvage and quarantine recovery"
                 );
-                Self::recover_corrupt_database(&db_path)?;
+                Self::recover_corrupt_database(&db_path)?
             }
             Err(err) => return Err(err),
-        }
-        Ok(Self { db_path })
+        };
+        Ok(Self {
+            db_path,
+            conn: Arc::new(Mutex::new(conn)),
+        })
     }
 
     #[must_use]
@@ -139,13 +153,17 @@ impl CineveilDb {
         &self.db_path
     }
 
-    fn connect(&self) -> Result<Connection, PersistenceError> {
-        open_configured_connection(&self.db_path)
+    fn lock_conn(&self) -> MutexGuard<'_, Connection> {
+        self.conn
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
-    fn ensure_schema(db_path: &Path) -> Result<(), PersistenceError> {
+    fn ensure_schema(db_path: &Path) -> Result<Connection, PersistenceError> {
         let mut conn = open_configured_connection(db_path)?;
-        conn.execute_batch("PRAGMA journal_mode=WAL; PRAGMA foreign_keys=OFF;")?;
+        conn.execute_batch(
+            "PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL; PRAGMA foreign_keys=OFF;",
+        )?;
 
         // Run a lightweight integrity/read probe against existing durable/cache schema so
         // corrupt pages in `sqlite_master` or table roots surface immediately here.
@@ -156,6 +174,19 @@ impl CineveilDb {
             CREATE_LIBRARY_FOLDERS_SQL,
             &["id", "path", "media_type"],
         )?;
+        // Upgrade older cache table that constrained `path UNIQUE` instead of `UNIQUE(path, media_type)`
+        // so one folder can hold both Video and Music entries without dropping Music records.
+        if let Ok(ddl) = tx.query_row(
+            "SELECT sql FROM sqlite_master WHERE type='table' AND name='library_folders';",
+            [],
+            |r| r.get::<_, String>(0),
+        ) && !ddl
+            .to_ascii_uppercase()
+            .contains("UNIQUE(PATH, MEDIA_TYPE)")
+        {
+            tx.execute_batch("DROP TABLE IF EXISTS library_folders;")?;
+            tx.execute_batch(CREATE_LIBRARY_FOLDERS_SQL)?;
+        }
         ensure_replaceable_table(
             &tx,
             "media_records",
@@ -197,24 +228,29 @@ impl CineveilDb {
         )?;
 
         ensure_durable_schema(&tx)?;
+        tx.execute_batch(CREATE_INDEXES_SQL)?;
         // Probe non-indexed table columns so corrupt B-tree table pages surface immediately
-        // (COUNT(*) on TEXT PRIMARY KEY may only scan the autoindex).
-        let _: i64 = tx.query_row("SELECT COUNT(title) FROM media_records;", [], |r| r.get(0))?;
+        // (COUNT(*) or indexed columns may only scan a covering index / autoindex).
+        let _: i64 = tx.query_row("SELECT COUNT(size_bytes) FROM media_records;", [], |r| {
+            r.get(0)
+        })?;
         let _: i64 = tx.query_row("SELECT COUNT(display_name) FROM playlists;", [], |r| {
             r.get(0)
         })?;
         let _: i64 = tx.query_row("SELECT COUNT(path) FROM playlist_items;", [], |r| r.get(0))?;
         tx.commit()?;
         conn.execute_batch("PRAGMA foreign_keys=ON;")?;
-        Ok(())
+        Ok(conn)
     }
 
-    fn recover_corrupt_database(db_path: &Path) -> Result<(), PersistenceError> {
+    fn recover_corrupt_database(db_path: &Path) -> Result<Connection, PersistenceError> {
         let salvaged = try_salvage_playlists(db_path);
         quarantine_corrupt_database(db_path)?;
 
         let mut conn = open_configured_connection(db_path)?;
-        conn.execute_batch("PRAGMA journal_mode=WAL; PRAGMA foreign_keys=OFF;")?;
+        conn.execute_batch(
+            "PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL; PRAGMA foreign_keys=OFF;",
+        )?;
         let tx = conn.transaction()?;
         tx.execute_batch(CREATE_LIBRARY_FOLDERS_SQL)?;
         tx.execute_batch(CREATE_MEDIA_RECORDS_SQL)?;
@@ -222,6 +258,7 @@ impl CineveilDb {
         tx.execute_batch(CREATE_RECENT_ENTRIES_SQL)?;
         tx.execute_batch(CREATE_PLAYLISTS_SQL)?;
         tx.execute_batch(CREATE_PLAYLIST_ITEMS_SQL)?;
+        tx.execute_batch(CREATE_INDEXES_SQL)?;
         tx.execute_batch(&format!(
             "PRAGMA user_version = {CURRENT_DURABLE_SCHEMA_VERSION};"
         ))?;
@@ -236,7 +273,7 @@ impl CineveilDb {
 
         tx.commit()?;
         conn.execute_batch("PRAGMA foreign_keys=ON;")?;
-        Ok(())
+        Ok(conn)
     }
 
     // ---- Playback Progress ---------------------------------------------------------------------
@@ -245,11 +282,11 @@ impl CineveilDb {
         &self,
         snapshot: &[PlaybackProgressEntry],
     ) -> Result<(), PersistenceError> {
-        let mut conn = self.connect()?;
+        let mut conn = self.lock_conn();
         let tx = conn.transaction()?;
         tx.execute("DELETE FROM playback_progress;", [])?;
         {
-            let mut stmt = tx.prepare(
+            let mut stmt = tx.prepare_cached(
                 "INSERT INTO playback_progress (location, position_ms) VALUES (?1, ?2);",
             )?;
             for item in snapshot {
@@ -261,9 +298,10 @@ impl CineveilDb {
     }
 
     pub fn load_playback_progress(&self) -> Result<Vec<PlaybackProgressEntry>, PersistenceError> {
-        let conn = self.connect()?;
-        let mut stmt = conn
-            .prepare("SELECT location, position_ms FROM playback_progress ORDER BY rowid ASC;")?;
+        let conn = self.lock_conn();
+        let mut stmt = conn.prepare_cached(
+            "SELECT location, position_ms FROM playback_progress ORDER BY rowid ASC;",
+        )?;
         let rows = stmt
             .query_map([], |row| {
                 Ok(PlaybackProgressEntry {
@@ -278,7 +316,7 @@ impl CineveilDb {
     // ---- Durable Playlists ---------------------------------------------------------------------
 
     pub fn save_playlist(&self, playlist: &PlaylistRecord) -> Result<(), PersistenceError> {
-        let mut conn = self.connect()?;
+        let mut conn = self.lock_conn();
         let tx = conn.transaction()?;
         tx.execute(
             "INSERT OR REPLACE INTO playlists (id, display_name, last_updated) VALUES (?1, ?2, ?3);",
@@ -293,7 +331,7 @@ impl CineveilDb {
             params![playlist.id],
         )?;
         {
-            let mut stmt = tx.prepare(
+            let mut stmt = tx.prepare_cached(
                 "INSERT INTO playlist_items (playlist_id, path, sort_order) VALUES (?1, ?2, ?3);",
             )?;
             for (idx, item) in playlist.items.iter().enumerate() {
@@ -305,19 +343,20 @@ impl CineveilDb {
     }
 
     pub fn load_playlist(&self, id: &str) -> Result<Option<PlaylistRecord>, PersistenceError> {
-        let conn = self.connect()?;
-        let mut stmt =
-            conn.prepare("SELECT id, display_name, last_updated FROM playlists WHERE id = ?1;")?;
-        let mut rows = stmt.query(params![id])?;
-        let Some(row) = rows.next()? else {
+        let conn = self.lock_conn();
+        let header: Option<(String, String, i64)> = {
+            let mut stmt = conn.prepare_cached(
+                "SELECT id, display_name, last_updated FROM playlists WHERE id = ?1;",
+            )?;
+            let mut rows = stmt.query(params![id])?;
+            match rows.next()? {
+                Some(row) => Some((row.get(0)?, row.get(1)?, row.get(2)?)),
+                None => None,
+            }
+        };
+        let Some((pid, display_name, last_updated_unix_ms)) = header else {
             return Ok(None);
         };
-        let pid: String = row.get(0)?;
-        let display_name: String = row.get(1)?;
-        let last_updated_unix_ms: i64 = row.get(2)?;
-        drop(rows);
-        drop(stmt);
-
         let items = read_playlist_items(&conn, &pid)?;
         Ok(Some(PlaylistRecord {
             id: pid,
@@ -328,18 +367,52 @@ impl CineveilDb {
     }
 
     pub fn list_playlists(&self) -> Result<Vec<PlaylistRecord>, PersistenceError> {
-        let conn = self.connect()?;
-        let mut stmt = conn.prepare(
-            "SELECT id, display_name, last_updated FROM playlists ORDER BY last_updated DESC;",
-        )?;
-        let headers: Vec<(String, String, i64)> = stmt
-            .query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))?
-            .collect::<Result<Vec<_>, _>>()?;
-        drop(stmt);
+        let conn = self.lock_conn();
+        let headers: Vec<(String, String, i64)> = {
+            let mut stmt = conn.prepare_cached(
+                "SELECT id, display_name, last_updated FROM playlists ORDER BY last_updated DESC;",
+            )?;
+            let mapped = stmt.query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))?;
+            mapped.collect::<Result<Vec<_>, _>>()?
+        };
+        if headers.is_empty() {
+            return Ok(Vec::new());
+        }
+
+        // Single batch query for all playlist items (eliminates N+1 queries!).
+        let mut items_by_playlist: HashMap<String, Vec<MediaRecord>> =
+            HashMap::with_capacity(headers.len());
+        {
+            let mut stmt = conn.prepare_cached(SELECT_ALL_PLAYLIST_ITEMS_WITH_METADATA_SQL)?;
+            let mut rows = stmt.query([])?;
+            while let Some(row) = rows.next()? {
+                let playlist_id: String = row.get(0)?;
+                let path: String = row.get(1)?;
+                let fallback_title = display_title_from_location(&path);
+                let rec = MediaRecord {
+                    path,
+                    title: row
+                        .get::<_, Option<String>>(2)?
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or(fallback_title),
+                    media_kind: MediaKind::from_i32(row.get::<_, Option<i32>>(3)?.unwrap_or(0)),
+                    date_added_unix_ms: row.get::<_, Option<i64>>(4)?.unwrap_or(0),
+                    duration_ms: row.get::<_, Option<i64>>(5)?.unwrap_or(0),
+                    year: row.get::<_, Option<i64>>(6)?.unwrap_or(0) as u32,
+                    artist: row.get::<_, Option<String>>(7)?.unwrap_or_default(),
+                    album: row.get::<_, Option<String>>(8)?.unwrap_or_default(),
+                    genre: row.get::<_, Option<String>>(9)?.unwrap_or_default(),
+                    width: row.get::<_, Option<i64>>(10)?.unwrap_or(0) as u32,
+                    height: row.get::<_, Option<i64>>(11)?.unwrap_or(0) as u32,
+                    size_bytes: row.get::<_, Option<i64>>(12)?.unwrap_or(0) as u64,
+                };
+                items_by_playlist.entry(playlist_id).or_default().push(rec);
+            }
+        }
 
         let mut out = Vec::with_capacity(headers.len());
         for (id, display_name, last_updated_unix_ms) in headers {
-            let items = read_playlist_items(&conn, &id)?;
+            let items = items_by_playlist.remove(&id).unwrap_or_default();
             out.push(PlaylistRecord {
                 id,
                 display_name,
@@ -351,7 +424,7 @@ impl CineveilDb {
     }
 
     pub fn delete_playlist(&self, id: &str) -> Result<(), PersistenceError> {
-        let conn = self.connect()?;
+        let conn = self.lock_conn();
         conn.execute("DELETE FROM playlists WHERE id = ?1;", params![id])?;
         Ok(())
     }
@@ -361,7 +434,7 @@ impl CineveilDb {
         if trimmed.is_empty() {
             return Ok(false);
         }
-        let conn = self.connect()?;
+        let conn = self.lock_conn();
         let updated = conn.execute(
             "UPDATE playlists SET display_name = ?1, last_updated = ?2 WHERE id = ?3;",
             params![trimmed, now_unix_ms(), id],
@@ -377,7 +450,7 @@ impl CineveilDb {
         replace_entry_id: Option<&str>,
         max_entries: usize,
     ) -> Result<(), PersistenceError> {
-        let mut conn = self.connect()?;
+        let mut conn = self.lock_conn();
         let tx = conn.transaction()?;
 
         if let Some(replace_id) = replace_entry_id
@@ -434,8 +507,8 @@ impl CineveilDb {
         &self,
         max_entries: usize,
     ) -> Result<Vec<RecentEntry>, PersistenceError> {
-        let conn = self.connect()?;
-        let mut stmt = conn.prepare(SELECT_RECENT_WITH_METADATA_SQL)?;
+        let conn = self.lock_conn();
+        let mut stmt = conn.prepare_cached(SELECT_RECENT_WITH_METADATA_SQL)?;
         let rows = stmt
             .query_map(
                 params![RecentKind::SingleMedia as i32, max_entries as i64],
@@ -503,13 +576,13 @@ impl CineveilDb {
     }
 
     pub fn delete_recent_entry(&self, id: &str) -> Result<(), PersistenceError> {
-        let conn = self.connect()?;
+        let conn = self.lock_conn();
         conn.execute("DELETE FROM recent_entries WHERE id = ?1;", params![id])?;
         Ok(())
     }
 
     pub fn clear_recent_entries(&self) -> Result<(), PersistenceError> {
-        let conn = self.connect()?;
+        let conn = self.lock_conn();
         conn.execute("DELETE FROM recent_entries;", [])?;
         Ok(())
     }
@@ -522,7 +595,7 @@ impl CineveilDb {
         folders: &[String],
         records: &[MediaRecord],
     ) -> Result<(), PersistenceError> {
-        let mut conn = self.connect()?;
+        let mut conn = self.lock_conn();
         let tx = conn.transaction()?;
 
         tx.execute(
@@ -530,7 +603,7 @@ impl CineveilDb {
             params![media_kind as i32],
         )?;
         {
-            let mut stmt = tx.prepare(
+            let mut stmt = tx.prepare_cached(
                 "INSERT OR IGNORE INTO library_folders (path, media_type) VALUES (?1, ?2);",
             )?;
             for folder in folders {
@@ -543,7 +616,7 @@ impl CineveilDb {
             params![media_kind as i32],
         )?;
         {
-            let mut stmt = tx.prepare(
+            let mut stmt = tx.prepare_cached(
                 "INSERT OR REPLACE INTO media_records
                  (path, title, media_type, date_added, duration_ms, year, artist, album, genre, width, height, size_bytes)
                  VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12);",
@@ -574,20 +647,23 @@ impl CineveilDb {
         &self,
         media_kind: MediaKind,
     ) -> Result<LibraryCacheSnapshot, PersistenceError> {
-        let conn = self.connect()?;
-        let mut f_stmt = conn
-            .prepare("SELECT path FROM library_folders WHERE media_type = ?1 ORDER BY path ASC;")?;
-        let folder_paths = f_stmt
-            .query_map(params![media_kind as i32], |r| r.get(0))?
-            .collect::<Result<Vec<String>, _>>()?;
+        let conn = self.lock_conn();
+        let folder_paths = {
+            let mut f_stmt = conn.prepare_cached(
+                "SELECT path FROM library_folders WHERE media_type = ?1 ORDER BY path ASC;",
+            )?;
+            let mapped = f_stmt.query_map(params![media_kind as i32], |r| r.get(0))?;
+            mapped.collect::<Result<Vec<String>, _>>()?
+        };
 
-        let mut r_stmt = conn.prepare(
-            "SELECT path, title, media_type, date_added, duration_ms, year, artist, album, genre, width, height, size_bytes
-             FROM media_records WHERE media_type = ?1 ORDER BY title COLLATE NOCASE ASC;",
-        )?;
-        let records = r_stmt
-            .query_map(params![media_kind as i32], row_to_media_record)?
-            .collect::<Result<Vec<_>, _>>()?;
+        let records = {
+            let mut r_stmt = conn.prepare_cached(
+                "SELECT path, title, media_type, date_added, duration_ms, year, artist, album, genre, width, height, size_bytes
+                 FROM media_records WHERE media_type = ?1 ORDER BY title COLLATE NOCASE ASC;",
+            )?;
+            let mapped = r_stmt.query_map(params![media_kind as i32], row_to_media_record)?;
+            mapped.collect::<Result<Vec<_>, _>>()?
+        };
 
         Ok(LibraryCacheSnapshot {
             folder_paths,
@@ -605,8 +681,8 @@ impl CineveilDb {
             return Ok(Vec::new());
         }
         let pattern = format!("%{}%", q.replace('%', "\\%").replace('_', "\\_"));
-        let conn = self.connect()?;
-        let mut stmt = conn.prepare(
+        let conn = self.lock_conn();
+        let mut stmt = conn.prepare_cached(
             "SELECT path, title, media_type, date_added, duration_ms, year, artist, album, genre, width, height, size_bytes
              FROM media_records
              WHERE title LIKE ?1 ESCAPE '\\' OR path LIKE ?1 ESCAPE '\\' OR artist LIKE ?1 ESCAPE '\\' OR album LIKE ?1 ESCAPE '\\'
@@ -908,8 +984,9 @@ pub fn now_unix_ms() -> i64 {
 const CREATE_LIBRARY_FOLDERS_SQL: &str = r#"
 CREATE TABLE IF NOT EXISTS library_folders (
     id         INTEGER PRIMARY KEY AUTOINCREMENT,
-    path       TEXT    UNIQUE NOT NULL,
-    media_type INTEGER        NOT NULL
+    path       TEXT    NOT NULL,
+    media_type INTEGER NOT NULL,
+    UNIQUE(path, media_type)
 );
 "#;
 
@@ -966,6 +1043,15 @@ CREATE TABLE IF NOT EXISTS playlist_items (
 );
 "#;
 
+const CREATE_INDEXES_SQL: &str = r#"
+CREATE INDEX IF NOT EXISTS idx_playlist_items_playlist_order
+    ON playlist_items (playlist_id, sort_order, id);
+CREATE INDEX IF NOT EXISTS idx_recent_entries_last_played
+    ON recent_entries (last_played DESC);
+CREATE INDEX IF NOT EXISTS idx_media_records_type_title
+    ON media_records (media_type, title COLLATE NOCASE);
+"#;
+
 const SELECT_PLAYLIST_ITEMS_WITH_METADATA_SQL: &str = r#"
 SELECT pi.path,
        mr.title, mr.media_type, mr.date_added, mr.duration_ms, mr.year,
@@ -974,6 +1060,15 @@ FROM playlist_items pi
 LEFT JOIN media_records mr ON mr.path = pi.path
 WHERE pi.playlist_id = ?1
 ORDER BY pi.sort_order, pi.id;
+"#;
+
+const SELECT_ALL_PLAYLIST_ITEMS_WITH_METADATA_SQL: &str = r#"
+SELECT pi.playlist_id, pi.path,
+       mr.title, mr.media_type, mr.date_added, mr.duration_ms, mr.year,
+       mr.artist, mr.album, mr.genre, mr.width, mr.height, mr.size_bytes
+FROM playlist_items pi
+LEFT JOIN media_records mr ON mr.path = pi.path
+ORDER BY pi.playlist_id, pi.sort_order, pi.id;
 "#;
 
 const SELECT_RECENT_WITH_METADATA_SQL: &str = r#"
@@ -1209,8 +1304,11 @@ mod tests {
         })
         .unwrap();
 
+        let db_path = db.path().to_path_buf();
+        drop(db);
+
         let (page_size, media_root_page): (usize, usize) = {
-            let conn = Connection::open(db.path()).unwrap();
+            let conn = Connection::open(&db_path).unwrap();
             conn.execute_batch("PRAGMA journal_mode=DELETE;").unwrap();
             conn.execute(
                 "UPDATE playlists SET last_updated = -1 WHERE id = 'pl_bad_ts';",
@@ -1239,10 +1337,10 @@ mod tests {
         };
 
         // Overwrite `media_records` root page with 0xFF bytes to trigger genuine SQLITE_CORRUPT
-        let mut bytes = std::fs::read(db.path()).unwrap();
+        let mut bytes = std::fs::read(&db_path).unwrap();
         let offset = (media_root_page - 1) * page_size;
         bytes[offset..offset + page_size].fill(0xFF);
-        std::fs::write(db.path(), &bytes).unwrap();
+        std::fs::write(&db_path, &bytes).unwrap();
 
         // Reopen -> salvages both playlists with exact order & duplicates intact!
         let recovered = CineveilDb::open_in_folder(dir.path()).unwrap();
@@ -1261,5 +1359,86 @@ mod tests {
         assert!(bad_ts.last_updated_unix_ms > 0);
         assert_eq!(bad_ts.items.len(), 1);
         assert_eq!(bad_ts.items[0].path, r"C:\Media\track_c.mp3");
+    }
+
+    #[test]
+    fn batch_list_playlists_preserves_order_empty_and_duplicates() {
+        let dir = tempdir().unwrap();
+        let db = CineveilDb::open_in_folder(dir.path()).unwrap();
+
+        db.save_playlist(&PlaylistRecord {
+            id: "pl_old".to_owned(),
+            display_name: "Old Empty".to_owned(),
+            last_updated_unix_ms: 1_000,
+            items: Vec::new(),
+        })
+        .unwrap();
+        db.save_playlist(&PlaylistRecord {
+            id: "pl_mid".to_owned(),
+            display_name: "Middle Mix".to_owned(),
+            last_updated_unix_ms: 2_000,
+            items: vec![
+                MediaRecord::minimal(r"C:\Media\z.mp4", MediaKind::Video),
+                MediaRecord::minimal(r"C:\Media\a.mp4", MediaKind::Video),
+                MediaRecord::minimal(r"C:\Media\z.mp4", MediaKind::Video),
+            ],
+        })
+        .unwrap();
+        db.save_playlist(&PlaylistRecord {
+            id: "pl_new".to_owned(),
+            display_name: "Newest".to_owned(),
+            last_updated_unix_ms: 3_000,
+            items: vec![MediaRecord::minimal(
+                r"C:\Media\only.flac",
+                MediaKind::Music,
+            )],
+        })
+        .unwrap();
+
+        let lists = db.list_playlists().unwrap();
+        assert_eq!(lists.len(), 3);
+        assert_eq!(lists[0].id, "pl_new");
+        assert_eq!(lists[0].items.len(), 1);
+        assert_eq!(lists[1].id, "pl_mid");
+        let mid_paths: Vec<&str> = lists[1].items.iter().map(|i| i.path.as_str()).collect();
+        assert_eq!(
+            mid_paths,
+            vec![r"C:\Media\z.mp4", r"C:\Media\a.mp4", r"C:\Media\z.mp4"]
+        );
+        assert_eq!(lists[2].id, "pl_old");
+        assert!(lists[2].items.is_empty());
+    }
+
+    #[test]
+    fn shared_folder_can_exist_in_both_video_and_music_libraries_and_upgrades_legacy_unique() {
+        let dir = tempdir().unwrap();
+        let db_path = dir.path().join(DB_FILE_NAME);
+        {
+            // Simulate legacy cache table where `path` had a global UNIQUE constraint.
+            let conn = Connection::open(&db_path).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE library_folders (id INTEGER PRIMARY KEY AUTOINCREMENT, path TEXT NOT NULL UNIQUE, media_type INTEGER NOT NULL);",
+            )
+            .unwrap();
+        }
+        let db = CineveilDb::open_in_folder(dir.path()).unwrap();
+        let shared = vec![r"D:\MixedMedia".to_owned()];
+        db.save_library_cache(MediaKind::Video, &shared, &[])
+            .unwrap();
+        db.save_library_cache(MediaKind::Music, &shared, &[])
+            .unwrap();
+
+        assert_eq!(
+            db.load_library_cache(MediaKind::Video)
+                .unwrap()
+                .folder_paths,
+            shared
+        );
+        assert_eq!(
+            db.load_library_cache(MediaKind::Music)
+                .unwrap()
+                .folder_paths,
+            shared
+        );
     }
 }

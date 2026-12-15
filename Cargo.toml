@@ -21,7 +21,6 @@ tracing = "0.1.44"
 tracing-subscriber = { version = "0.3.23", features = ["env-filter", "fmt"] }
 rusqlite = { version = "0.43.0", features = ["bundled"] }
 rand = "0.10.4"
-regex = "1.13.2"
 proptest = "1.12.0"
 tempfile = "3.23.0"
 tao = "0.38.0"
