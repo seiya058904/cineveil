@@ -401,6 +401,9 @@ impl MpvEngine {
         ctx.set_option_cstr(c"input-cursor", c"no")?;
         ctx.set_option_cstr(c"idle", c"yes")?;
         ctx.set_option_cstr(c"keep-open", c"yes")?;
+        // Hold the final frame at EOF without mutating global `pause=yes`, preventing
+        // EOF auto-advance (including seeking past EOF) from opening the next track paused.
+        ctx.set_option_cstr(c"keep-open-pause", c"no")?;
         ctx.set_option_cstr(c"config", c"no")?;
         ctx.set_option_cstr(c"load-scripts", c"no")?;
         ctx.set_option_cstr(c"ytdl", c"no")?;
@@ -742,6 +745,9 @@ impl MpvEngine {
         let session_gen = SessionGeneration(next);
         self.ctx.set_property_bool_cstr(c"pause", start_paused)?;
         self.ctx.command(&["loadfile", location, "replace"])?;
+        if !start_paused {
+            let _ = self.ctx.set_property_bool_cstr(c"pause", false);
+        }
         if let Ok(entry_id) = self.ctx.get_property_i64_cstr(c"playlist/0/id") {
             let mut tracker = self
                 .entry_generations

@@ -944,6 +944,10 @@ fn main() {
                 ..
             } => match event {
                 WindowEvent::CloseRequested => {
+                    info!(
+                        is_main = (window_id == main_window.id()),
+                        "Window close requested"
+                    );
                     scan_cancel.store(true, Ordering::Release);
                     if let Some((_, _, _, stage)) = inflight_thumb_cmd.take() {
                         let _ = std::fs::remove_file(&stage);

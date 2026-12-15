@@ -598,6 +598,8 @@ impl<B: PlaybackBackend> PlayerController<B> {
         };
         if self.state == PlaybackState::Ended && clamped < self.duration_ms {
             let _ = self.backend.play();
+            self.state = PlaybackState::Playing;
+            self.controls.set_playing(true, now_ms);
         }
         self.backend.seek_absolute_ms(clamped)?;
         self.position_ms = clamped;
@@ -1052,6 +1054,7 @@ impl<B: PlaybackBackend> PlayerController<B> {
                         let _ = self.seek_absolute_ms_at(0, now_ms);
                         let _ = self.backend.play();
                         self.state = PlaybackState::Playing;
+                        self.controls.set_playing(true, now_ms);
                     }
                     NavigationAction::SelectIndex(_) => {
                         let _ = self.open_current_queue_item(now_ms);
@@ -1805,5 +1808,48 @@ mod tests {
         ctrl.update_settings(unchanged_settings);
         assert_eq!(ctrl.backend().set_volume_calls, vol_calls_before);
         assert_eq!(ctrl.backend().set_muted_calls, mute_calls_before);
+    }
+
+    #[test]
+    fn seeking_back_from_ended_and_track_repeat_restore_playing_state() {
+        let mut ctrl = PlayerController::new(MockBackend::default(), None, AppSettings::default());
+        ctrl.open_locations(vec![r"C:\Movies\clip.mkv".to_owned()], 0, None, 100)
+            .unwrap();
+        let g1 = ctrl.active_generation;
+        ctrl.on_backend_event(
+            BackendEvent::DurationChanged {
+                generation: g1,
+                duration_ms: 20_000,
+            },
+            110,
+        );
+        ctrl.on_backend_event(
+            BackendEvent::StateChanged {
+                generation: g1,
+                state: PlaybackState::Ended,
+            },
+            20_000,
+        );
+        ctrl.on_backend_event(BackendEvent::MediaEnded { generation: g1 }, 20_000);
+        assert_eq!(ctrl.state(), PlaybackState::Ended);
+        assert!(!ctrl.controls().is_playing);
+
+        // Seeking backward from Ended must immediately restore Playing + controls auto-hide eligibility.
+        ctrl.seek_absolute_ms_at(5_000, 20_500).unwrap();
+        assert_eq!(ctrl.state(), PlaybackState::Playing);
+        assert!(ctrl.controls().is_playing);
+
+        // RepeatMode::Track MediaEnded must also keep controls.is_playing == true.
+        ctrl.queue.set_repeat_mode(RepeatMode::Track);
+        ctrl.on_backend_event(
+            BackendEvent::StateChanged {
+                generation: g1,
+                state: PlaybackState::Ended,
+            },
+            40_000,
+        );
+        ctrl.on_backend_event(BackendEvent::MediaEnded { generation: g1 }, 40_000);
+        assert_eq!(ctrl.state(), PlaybackState::Playing);
+        assert!(ctrl.controls().is_playing);
     }
 }
