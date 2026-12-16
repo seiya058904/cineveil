@@ -1,9 +1,7 @@
 <a id="top"></a>
 
 <p align="center">
-  <a href="https://github.com/seiya058904/cineveil/releases/latest">
-    <img src="assets/brand/cineveil-hero-banner.webp" width="100%" alt="Cineveil — A cinema screen that fades out of the way. Native Windows Rust media player with libmpv GPU playback and Obsidian Cinema Glass HUD." />
-  </a>
+  <a href="https://github.com/seiya058904/cineveil/releases/latest"><img src="assets/brand/readme-cover.svg" width="100%" alt="Cineveil — The last light on a cinema screen seen over rows of velvet seats." /></a>
 </p>
 
 <div align="center">
@@ -43,6 +41,12 @@
 <p><sub>4.51 MiB RUST BINARY &nbsp;·&nbsp; PORTABLE ZIP &nbsp;·&nbsp; NO TELEMETRY &nbsp;·&nbsp; NO ACCOUNTS &nbsp;·&nbsp; NO BACKGROUND SERVICES</sub></p>
 
 </div>
+
+<p align="center">
+  <a href="https://github.com/seiya058904/cineveil/releases/latest">
+    <img src="assets/brand/cineveil-hero-banner.webp" width="100%" alt="Cineveil — A cinema screen that fades out of the way. Native Windows Rust media player with libmpv GPU playback and Obsidian Cinema Glass HUD." />
+  </a>
+</p>
 
 ---
 

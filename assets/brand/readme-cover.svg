@@ -1,0 +1,69 @@
+<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" width="1200" height="440" viewBox="0 0 1200 440" role="img" aria-labelledby="title desc">
+<title id="title">Cineveil</title>
+<desc id="desc">The last light on a cinema screen seen over rows of velvet seats.</desc>
+<defs>
+<linearGradient id="screen" x2="0" y2="1">
+<stop offset="0" stop-color="#090d19"/>
+<stop offset="0.3" stop-color="#272641"/>
+<stop offset="0.7" stop-color="#bc5361"/>
+<stop offset="1" stop-color="#ffba68"/>
+</linearGradient>
+<linearGradient id="velvet" x2="0" y2="1">
+<stop offset="0" stop-color="#a13848"/>
+<stop offset="0.5" stop-color="#3e1a2c"/>
+<stop offset="1" stop-color="#120f1e"/>
+</linearGradient>
+<g id="seat">
+<path fill="url(#velvet)" d="M-54 82L-50 14Q-49-4-29-5H29Q49-4 50 14L54 82Z" stroke="#1a1120" stroke-width="5"/>
+</g>
+</defs>
+<rect x="0" y="0" width="1200" height="520" rx="0" fill="#0c0e18"/>
+<path fill="url(#screen)" d="M118 0H1082L1145 326H55Z"/>
+<circle cx="888" cy="278" r="75" fill="#ffcf84"/>
+<path fill="#793247" d="M0 239L0 177L33 189.4L66 198.2L99 218.4L132 216.5L165 226.3L198 246.5L231 260.4L264 269.1L297 279.8L330 273L363 284.5L396 287L429 279.2L462 292L495 296.6L528 286.1L561 279.8L594 278.3L627 273.4L660 275.6L693 285.6L726 280.9L759 277.3L792 261.4L825 275L858 274.5L891 271.8L924 256.8L957 256.2L990 246.3L1023 247.1L1056 242.3L1089 239.1L1122 233.6L1155 226.1L1188 214.1V440H0Z"/>
+<path fill="#391f36" d="M0 239L0 241L33 255.3L66 259L99 267.3L132 261.9L165 259.1L198 262.1L231 280L264 272.4L297 272.9L330 277.8L363 289.1L396 297.1L429 292L462 291.1L495 301.9L528 310.3L561 309.2L594 310.8L627 320.4L660 328L693 319.3L726 339.1L759 341.2L792 325.5L825 331.9L858 322.8L891 325.3L924 323.5L957 309.5L990 307.4L1023 284.8L1056 273.3L1089 254L1122 246.7L1155 245.8L1188 221.9V440H0Z"/>
+<path fill="#141328" d="M0 239L0 291.1L33 286.4L66 268.7L99 276.4L132 270.3L165 275.4L198 273L231 265.5L264 279L297 274.5L330 296.1L363 291.4L396 308.9L429 312.3L462 338.7L495 339.1L528 350.9L561 368.4L594 366.7L627 378.9L660 395.1L693 382.4L726 386.4L759 400.2L792 390.2L825 377.1L858 365.9L891 369.9L924 340.7L957 335.9L990 324L1023 294.9L1056 286.3L1089 258.4L1122 245.3L1155 250.2L1188 233.2V440H0Z"/>
+<text x="600" y="179" fill="#ffedd8" font-family="Georgia,serif" font-size="134" text-anchor="middle" letter-spacing="2">Cineveil</text>
+<use xlink:href="#seat" transform="translate(-47 299) rotate(0) scale(0.9)"/>
+<use xlink:href="#seat" transform="translate(47 301.7) rotate(0) scale(0.9)"/>
+<use xlink:href="#seat" transform="translate(141 309.2) rotate(0) scale(0.9)"/>
+<use xlink:href="#seat" transform="translate(235 319.9) rotate(0) scale(0.9)"/>
+<use xlink:href="#seat" transform="translate(329 331.2) rotate(0) scale(0.9)"/>
+<use xlink:href="#seat" transform="translate(423 340.7) rotate(0) scale(0.9)"/>
+<use xlink:href="#seat" transform="translate(517 346.2) rotate(0) scale(0.9)"/>
+<use xlink:href="#seat" transform="translate(611 346.4) rotate(0) scale(0.9)"/>
+<use xlink:href="#seat" transform="translate(705 341.4) rotate(0) scale(0.9)"/>
+<use xlink:href="#seat" transform="translate(799 332.2) rotate(0) scale(0.9)"/>
+<use xlink:href="#seat" transform="translate(893 320.9) rotate(0) scale(0.9)"/>
+<use xlink:href="#seat" transform="translate(987 310.1) rotate(0) scale(0.9)"/>
+<use xlink:href="#seat" transform="translate(1081 302.2) rotate(0) scale(0.9)"/>
+<use xlink:href="#seat" transform="translate(1175 299) rotate(0) scale(0.9)"/>
+<use xlink:href="#seat" transform="translate(-13.5 351) rotate(0) scale(1)"/>
+<use xlink:href="#seat" transform="translate(95.5 353.7) rotate(0) scale(1)"/>
+<use xlink:href="#seat" transform="translate(204.5 361.2) rotate(0) scale(1)"/>
+<use xlink:href="#seat" transform="translate(313.5 371.9) rotate(0) scale(1)"/>
+<use xlink:href="#seat" transform="translate(422.5 383.2) rotate(0) scale(1)"/>
+<use xlink:href="#seat" transform="translate(531.5 392.7) rotate(0) scale(1)"/>
+<use xlink:href="#seat" transform="translate(640.5 398.2) rotate(0) scale(1)"/>
+<use xlink:href="#seat" transform="translate(749.5 398.4) rotate(0) scale(1)"/>
+<use xlink:href="#seat" transform="translate(858.5 393.4) rotate(0) scale(1)"/>
+<use xlink:href="#seat" transform="translate(967.5 384.2) rotate(0) scale(1)"/>
+<use xlink:href="#seat" transform="translate(1076.5 372.9) rotate(0) scale(1)"/>
+<use xlink:href="#seat" transform="translate(1185.5 362.1) rotate(0) scale(1)"/>
+<use xlink:href="#seat" transform="translate(1294.5 354.2) rotate(0) scale(1)"/>
+<use xlink:href="#seat" transform="translate(1403.5 351) rotate(0) scale(1)"/>
+<use xlink:href="#seat" transform="translate(-62 403) rotate(0) scale(1.1)"/>
+<use xlink:href="#seat" transform="translate(62 405.7) rotate(0) scale(1.1)"/>
+<use xlink:href="#seat" transform="translate(186 413.2) rotate(0) scale(1.1)"/>
+<use xlink:href="#seat" transform="translate(310 423.9) rotate(0) scale(1.1)"/>
+<use xlink:href="#seat" transform="translate(434 435.2) rotate(0) scale(1.1)"/>
+<use xlink:href="#seat" transform="translate(558 444.7) rotate(0) scale(1.1)"/>
+<use xlink:href="#seat" transform="translate(682 450.2) rotate(0) scale(1.1)"/>
+<use xlink:href="#seat" transform="translate(806 450.4) rotate(0) scale(1.1)"/>
+<use xlink:href="#seat" transform="translate(930 445.4) rotate(0) scale(1.1)"/>
+<use xlink:href="#seat" transform="translate(1054 436.2) rotate(0) scale(1.1)"/>
+<use xlink:href="#seat" transform="translate(1178 424.9) rotate(0) scale(1.1)"/>
+<use xlink:href="#seat" transform="translate(1302 414.1) rotate(0) scale(1.1)"/>
+<use xlink:href="#seat" transform="translate(1426 406.2) rotate(0) scale(1.1)"/>
+<use xlink:href="#seat" transform="translate(1550 403) rotate(0) scale(1.1)"/>
+</svg>
