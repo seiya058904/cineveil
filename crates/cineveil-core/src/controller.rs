@@ -123,6 +123,7 @@ pub enum AppNotification {
 /// Serializable state snapshot pushed to the frontend UI over IPC.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PlayerSnapshot {
+    pub generation: SessionGeneration,
     pub state: PlaybackState,
     pub position_ms: i64,
     pub duration_ms: i64,
@@ -354,6 +355,7 @@ impl<B: PlaybackBackend> PlayerController<B> {
     pub fn snapshot(&self) -> PlayerSnapshot {
         let current = self.queue.current_item();
         PlayerSnapshot {
+            generation: self.active_generation,
             state: self.state,
             position_ms: self.position_ms,
             duration_ms: self.duration_ms,
@@ -579,7 +581,7 @@ impl<B: PlaybackBackend> PlayerController<B> {
         self.tracks.clear();
         self.raw_chapters.clear();
         self.chapters.clear();
-        self.pending_resume_ms = None;
+        self.cancel_pending_resume();
         self.seek_in_flight = false;
         self.seek_target_ms = None;
         self.controls.set_playing(false, now_ms);
@@ -588,6 +590,22 @@ impl<B: PlaybackBackend> PlayerController<B> {
 
     pub fn seek_absolute_ms(&mut self, target_ms: i64) -> Result<i64, String> {
         self.seek_absolute_ms_at(target_ms, 0)
+    }
+
+    /// A scrub belongs to one open file. A resume offer also expires on the next seek.
+    pub fn seek_from_snapshot(
+        &mut self,
+        generation: SessionGeneration,
+        resume_seek_seq: Option<u64>,
+        target_ms: i64,
+        now_ms: u64,
+    ) -> Result<(), String> {
+        if generation == self.active_generation
+            && resume_seek_seq.is_none_or(|seq| seq == self.seek_seq)
+        {
+            self.seek_absolute_ms_at(target_ms, now_ms)?;
+        }
+        Ok(())
     }
 
     pub fn seek_absolute_ms_at(&mut self, target_ms: i64, now_ms: u64) -> Result<i64, String> {
@@ -602,6 +620,7 @@ impl<B: PlaybackBackend> PlayerController<B> {
             self.controls.set_playing(true, now_ms);
         }
         self.backend.seek_absolute_ms(clamped)?;
+        self.cancel_pending_resume();
         self.position_ms = clamped;
         self.seek_in_flight = true;
         self.seek_target_ms = Some(clamped);
@@ -631,6 +650,8 @@ impl<B: PlaybackBackend> PlayerController<B> {
     }
 
     pub fn previous_track(&mut self, now_ms: u64) -> Result<NavigationAction, String> {
+        // previous() changes the selection in place without reordering the queue.
+        let outgoing = self.queue.current_index();
         let is_playing = self.state == PlaybackState::Playing;
         let action = self.queue.previous(is_playing, self.position_ms);
         match action {
@@ -638,7 +659,7 @@ impl<B: PlaybackBackend> PlayerController<B> {
                 self.seek_absolute_ms_at(0, now_ms)?;
             }
             NavigationAction::SelectIndex(_) => {
-                self.flush_current_progress(now_ms);
+                self.flush_progress_for_index(outgoing, now_ms);
                 self.open_current_queue_item(now_ms)?;
             }
             _ => {}
@@ -1096,7 +1117,11 @@ impl<B: PlaybackBackend> PlayerController<B> {
     }
 
     pub fn flush_current_progress(&mut self, now_ms: u64) {
-        if let Some(current) = self.queue.current_item() {
+        self.flush_progress_for_index(self.queue.current_index(), now_ms);
+    }
+
+    fn flush_progress_for_index(&mut self, index: Option<usize>, now_ms: u64) {
+        if let Some(current) = index.and_then(|i| self.queue.items().get(i)) {
             let policy = self.progress_policy();
             self.progress.record_sample(
                 &policy,
@@ -1129,7 +1154,7 @@ impl<B: PlaybackBackend> PlayerController<B> {
         self.chapters.clear();
         self.last_error = None;
         self.preferred_sub_applied = false;
-        self.pending_resume_ms = None;
+        self.cancel_pending_resume();
         self.seek_in_flight = false;
         self.seek_target_ms = None;
         if self.subtitle_delay_ms != 0 {
@@ -1198,6 +1223,12 @@ impl<B: PlaybackBackend> PlayerController<B> {
         }
 
         Ok(())
+    }
+
+    fn cancel_pending_resume(&mut self) {
+        self.pending_resume_ms = None;
+        self.pending_notifications
+            .retain(|n| !matches!(n, AppNotification::ResumeAvailable { .. }));
     }
 
     fn try_apply_pending_resume(&mut self, now_ms: u64) {
@@ -1400,6 +1431,104 @@ mod tests {
         );
         assert_eq!(ctrl.snapshot().state, PlaybackState::Playing);
         assert_eq!(ctrl.snapshot().duration_ms, 180_000);
+    }
+
+    #[test]
+    fn stale_scrub_and_resume_cannot_override_newer_input_or_reopened_file() {
+        let mut ctrl = PlayerController::new(MockBackend::default(), None, AppSettings::default());
+        ctrl.open_locations(vec!["a.mp4".into()], 0, None, 0)
+            .unwrap();
+        let first = ctrl.snapshot();
+        ctrl.seek_from_snapshot(first.generation, None, 45_000, 10)
+            .unwrap();
+        ctrl.seek_from_snapshot(first.generation, Some(first.seek_seq), 80_000, 20)
+            .unwrap();
+        ctrl.retry_current(30).unwrap();
+        ctrl.seek_from_snapshot(first.generation, None, 65_000, 40)
+            .unwrap();
+        assert_eq!(ctrl.backend().seeks, [45_000]);
+        let current = ctrl.snapshot();
+        ctrl.seek_from_snapshot(current.generation, Some(current.seek_seq), 80_000, 50)
+            .unwrap();
+        assert_eq!(ctrl.backend().seeks, [45_000, 80_000]);
+    }
+
+    #[test]
+    fn previous_saves_the_outgoing_item_before_switching() {
+        let dir = tempdir().unwrap();
+        let db = CineveilDb::open_in_folder(dir.path()).unwrap();
+        let mut ctrl = PlayerController::new(
+            MockBackend::default(),
+            Some(db.clone()),
+            AppSettings::default(),
+        );
+        ctrl.open_locations(vec!["a.mp4".into(), "b.mp4".into()], 0, None, 0)
+            .unwrap();
+        ctrl.duration_ms = 100_000;
+        ctrl.seek_absolute_ms_at(40_000, 100).unwrap();
+        ctrl.next_track(200).unwrap();
+        ctrl.duration_ms = 100_000;
+        ctrl.pause(300).unwrap();
+        ctrl.seek_absolute_ms_at(70_000, 400).unwrap();
+        assert_eq!(
+            ctrl.previous_track(500).unwrap(),
+            NavigationAction::SelectIndex(0)
+        );
+        let saved = db.load_playback_progress().unwrap();
+        assert_eq!(
+            saved
+                .iter()
+                .map(|p| (p.location.as_str(), p.position_ms))
+                .collect::<Vec<_>>(),
+            [("b.mp4", 70_000), ("a.mp4", 40_000)]
+        );
+        assert!(matches!(
+            ctrl.drain_notifications().as_slice(),
+            [AppNotification::ResumeAvailable {
+                position_ms: 40_000,
+                ..
+            }]
+        ));
+    }
+
+    #[test]
+    fn new_selection_and_manual_seek_supersede_undelivered_resume() {
+        let mut ctrl = PlayerController::new(MockBackend::default(), None, AppSettings::default());
+        ctrl.progress.update("a.mp4", 40_000, 0);
+        ctrl.progress.update("b.mp4", 70_000, 0);
+        ctrl.open_locations(vec!["a.mp4".into(), "b.mp4".into()], 0, None, 10)
+            .unwrap();
+        ctrl.next_track(20).unwrap();
+        assert!(matches!(
+            ctrl.drain_notifications().as_slice(),
+            [AppNotification::ResumeAvailable {
+                position_ms: 70_000,
+                ..
+            }]
+        ));
+        ctrl.retry_current(30).unwrap();
+        ctrl.seek_absolute_ms_at(20_000, 40).unwrap();
+        assert!(!ctrl.has_pending_notifications());
+
+        ctrl.settings.auto_resume_playback = true;
+        ctrl.retry_current(50).unwrap();
+        ctrl.seek_absolute_ms_at(30_000, 60).unwrap();
+        let generation = ctrl.active_generation;
+        ctrl.on_backend_event(
+            BackendEvent::SeekableChanged {
+                generation,
+                seekable: true,
+            },
+            70,
+        );
+        ctrl.on_backend_event(
+            BackendEvent::StateChanged {
+                generation,
+                state: PlaybackState::Playing,
+            },
+            80,
+        );
+        assert_eq!(ctrl.backend().seeks, [20_000, 30_000]);
     }
 
     #[test]

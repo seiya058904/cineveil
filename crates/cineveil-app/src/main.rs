@@ -864,7 +864,7 @@ fn main() {
                     if let Some((_, _, _, stage)) = inflight_thumb_cmd.take() {
                         let _ = std::fs::remove_file(&stage);
                     }
-                    controller.flush_progress_to_disk();
+                    controller.flush_current_progress(now);
                     if let Some(db) = controller.db() {
                         let _ = db.checkpoint();
                     }
@@ -952,7 +952,7 @@ fn main() {
                     if let Some((_, _, _, stage)) = inflight_thumb_cmd.take() {
                         let _ = std::fs::remove_file(&stage);
                     }
-                    controller.flush_progress_to_disk();
+                    controller.flush_current_progress(app_now_ms(boot));
                     if let Some(db) = controller.db() {
                         let _ = db.checkpoint();
                     }
@@ -1725,8 +1725,8 @@ fn main() {
                         let _ = controller.toggle_play_pause(now);
                         push_state(&webview, &mut controller, false, false);
                     }
-                    UiCommand::SeekAbsoluteMs { position_ms } => {
-                        let _ = controller.seek_absolute_ms_at(position_ms, now);
+                    UiCommand::SeekAbsoluteMs { generation, resume_seek_seq, position_ms } => {
+                        let _ = controller.seek_from_snapshot(generation, resume_seek_seq, position_ms, now);
                         push_state(&webview, &mut controller, false, false);
                     }
                     UiCommand::SeekRelativeMs { delta_ms } => {

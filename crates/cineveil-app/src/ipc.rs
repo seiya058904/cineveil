@@ -46,6 +46,8 @@ pub enum UiCommand {
     RetryCurrent,
     TogglePlayPause,
     SeekAbsoluteMs {
+        generation: cineveil_core::SessionGeneration,
+        resume_seek_seq: Option<u64>,
         position_ms: i64,
     },
     SeekRelativeMs {

@@ -72,7 +72,7 @@
     queueOpen: false,
     modalKind: null, // null | "info" | "settings" | "url" | "save_playlist" | "rename_playlist" | "shortcuts"
     contextOpen: false,
-    draggingScrub: false,
+    scrubPointerId: null,
     preDragPosMs: 0,
     scrubRatio: 0,
     lastLiveSeekAt: 0,
@@ -246,7 +246,7 @@
       state.queueOpen ||
       state.modalKind !== null ||
       state.contextOpen ||
-      state.draggingScrub;
+      state.scrubPointerId !== null;
     post({ type: "set_hud_blocked", blocked });
   }
 
@@ -394,7 +394,7 @@
 
     const wrap = el("scrubberWrap");
     wrap.classList.toggle("non-seekable", dur <= 0 || isLive);
-    wrap.classList.toggle("seeking", Boolean(seeking) && !state.draggingScrub);
+    wrap.classList.toggle("seeking", Boolean(seeking) && state.scrubPointerId === null);
     el("scrubberFill").style.width = pctStr;
     el("scrubberThumb").style.left = pctStr;
     wrap.setAttribute("aria-valuenow", String(Math.round(pct)));
@@ -407,7 +407,7 @@
     if (!s) return;
     const dur = Math.max(0, s.duration_ms || 0);
     const isLive = dur === 0 && !s.seekable && (s.state === "playing" || s.state === "buffering");
-    const pos = state.draggingScrub ? Math.round(state.scrubRatio * dur) : Math.max(0, s.position_ms || 0);
+    const pos = state.scrubPointerId !== null ? Math.round(state.scrubRatio * dur) : Math.max(0, s.position_ms || 0);
     renderScrubberVisual(pos, dur, isLive, s.seeking);
 
     el("bufferingPill").classList.toggle("hidden", !s.buffering);
@@ -499,7 +499,7 @@
     // Scrubber & Timestamps
     const dur = Math.max(0, s.duration_ms || 0);
     const isLive = dur === 0 && !s.seekable && (s.state === "playing" || s.state === "buffering");
-    const pos = state.draggingScrub ? Math.round(state.scrubRatio * dur) : Math.max(0, s.position_ms || 0);
+    const pos = state.scrubPointerId !== null ? Math.round(state.scrubRatio * dur) : Math.max(0, s.position_ms || 0);
     renderScrubberVisual(pos, dur, isLive, s.seeking);
 
     // Fullscreen & PiP states
@@ -2399,6 +2399,22 @@
 
   // ---- Interactive Scrubber (Live Throttled Preview, Edge-Clamped Tooltip, Cancelable!) ----
 
+  function seekAbsolute(position_ms, generation = state.snapshot?.generation, resume_seek_seq) {
+    if (generation !== undefined) post({ type: "seek_absolute_ms", generation, position_ms, resume_seek_seq });
+  }
+
+  function endScrub() {
+    const id = state.scrubPointerId;
+    if (id === null) return;
+    state.scrubPointerId = null;
+    state.lastSentSeekMs = null;
+    const wrap = el("scrubberWrap");
+    wrap.classList.remove("dragging");
+    el("scrubberTooltip").classList.remove("visible");
+    if (wrap.hasPointerCapture(id)) wrap.releasePointerCapture(id);
+    syncOverlayBlocker();
+  }
+
   function setupScrubber() {
     const wrap = el("scrubberWrap");
     const hoverFill = el("scrubberHoverFill");
@@ -2461,13 +2477,9 @@
     }
 
     function cancelDrag() {
-      if (!state.draggingScrub) return;
-      state.draggingScrub = false;
-      state.lastSentSeekMs = null;
-      wrap.classList.remove("dragging");
-      tooltip.classList.remove("visible");
-      post({ type: "seek_absolute_ms", position_ms: state.preDragPosMs });
-      syncOverlayBlocker();
+      if (state.scrubPointerId === null) return;
+      endScrub();
+      seekAbsolute(state.preDragPosMs);
       renderPlaybackTick();
       showOsd("Seek cancelled");
     }
@@ -2477,12 +2489,13 @@
     });
 
     wrap.addEventListener("pointermove", (e) => {
+      if (state.scrubPointerId !== null && state.scrubPointerId !== e.pointerId) return;
       const s = state.snapshot;
       const dur = s ? Math.max(0, s.duration_ms || 0) : 0;
       if (dur <= 0) return;
       const r = ratioFromEvent(e);
       updateHoverPreview(r);
-      if (state.draggingScrub) {
+      if (state.scrubPointerId !== null) {
         state.scrubRatio = r;
         const targetMs = Math.round(r * dur);
         renderScrubberVisual(targetMs, dur, false, false);
@@ -2491,19 +2504,20 @@
         if (now - state.lastLiveSeekAt >= 65 && targetMs !== state.lastSentSeekMs) {
           state.lastLiveSeekAt = now;
           state.lastSentSeekMs = targetMs;
-          post({ type: "seek_absolute_ms", position_ms: targetMs });
+          seekAbsolute(targetMs);
         }
       }
     });
 
     wrap.addEventListener("pointerleave", () => {
-      if (!state.draggingScrub) {
+      if (state.scrubPointerId === null) {
         tooltip.classList.remove("visible");
         cachedWrapRect = null;
       }
     });
 
     wrap.addEventListener("pointerdown", (e) => {
+      if (state.scrubPointerId !== null) return;
       const s = state.snapshot;
       const dur = s ? Math.max(0, s.duration_ms || 0) : 0;
       if (dur <= 0 || !s.seekable) return;
@@ -2511,7 +2525,7 @@
       refreshWrapRect();
       wrap.setPointerCapture(e.pointerId);
       state.preDragPosMs = Math.max(0, s.position_ms || 0);
-      state.draggingScrub = true;
+      state.scrubPointerId = e.pointerId;
       wrap.classList.add("dragging");
       state.scrubRatio = ratioFromEvent(e);
       const targetMs = Math.round(state.scrubRatio * dur);
@@ -2521,35 +2535,32 @@
       // Immediate first seek so clicking any spot on the timeline responds instantaneously
       state.lastLiveSeekAt = performance.now();
       state.lastSentSeekMs = targetMs;
-      post({ type: "seek_absolute_ms", position_ms: targetMs });
+      seekAbsolute(targetMs);
     });
 
     wrap.addEventListener("pointerup", (e) => {
-      if (!state.draggingScrub) return;
-      state.draggingScrub = false;
-      wrap.classList.remove("dragging");
-      tooltip.classList.remove("visible");
+      if (state.scrubPointerId !== e.pointerId) return;
       const dur = state.snapshot ? Math.max(0, state.snapshot.duration_ms || 0) : 0;
       const targetMs = Math.round(state.scrubRatio * dur);
       if (state.snapshot) {
         state.snapshot.position_ms = targetMs;
       }
       if (targetMs !== state.lastSentSeekMs) {
-        post({ type: "seek_absolute_ms", position_ms: targetMs });
+        seekAbsolute(targetMs);
       }
-      state.lastSentSeekMs = null;
-      syncOverlayBlocker();
-      if (wrap.hasPointerCapture(e.pointerId)) {
-        wrap.releasePointerCapture(e.pointerId);
-      }
+      endScrub();
     });
 
-    wrap.addEventListener("pointercancel", () => cancelDrag());
+    function onCaptureLost(e) {
+      if (state.scrubPointerId === e.pointerId) cancelDrag();
+    }
+    wrap.addEventListener("pointercancel", onCaptureLost);
+    wrap.addEventListener("lostpointercapture", onCaptureLost);
 
     wrap.addEventListener("keydown", (e) => {
       const s = state.snapshot;
       if (!s || !s.duration_ms || !s.seekable) return;
-      if (e.key === "Escape" && state.draggingScrub) {
+      if (e.key === "Escape" && state.scrubPointerId !== null) {
         e.preventDefault();
         e.stopPropagation();
         cancelDrag();
@@ -2571,17 +2582,18 @@
       } else if (e.key === "Home") {
         e.preventDefault();
         e.stopPropagation();
-        post({ type: "seek_absolute_ms", position_ms: 0 });
+        seekAbsolute(0);
       } else if (e.key === "End") {
         e.preventDefault();
         e.stopPropagation();
-        post({ type: "seek_absolute_ms", position_ms: s.duration_ms });
+        seekAbsolute(s.duration_ms);
       }
     });
 
     window.addEventListener("keydown", (e) => {
-      if (e.key === "Escape" && state.draggingScrub) {
+      if (e.key === "Escape" && state.scrubPointerId !== null) {
         e.preventDefault();
+        e.stopImmediatePropagation();
         cancelDrag();
       }
     });
@@ -2765,15 +2777,15 @@
         showOsd("Frame -1");
       } else if (key === "Home") {
         e.preventDefault();
-        post({ type: "seek_absolute_ms", position_ms: 0 });
+        seekAbsolute(0);
       } else if (key === "End" && state.snapshot) {
         e.preventDefault();
-        post({ type: "seek_absolute_ms", position_ms: state.snapshot.duration_ms || 0 });
+        seekAbsolute(state.snapshot.duration_ms || 0);
       } else if (/^[0-9]$/.test(key) && state.snapshot && state.snapshot.duration_ms > 0) {
         e.preventDefault();
         const pct = Number(key) * 10;
         const target = Math.round((state.snapshot.duration_ms * pct) / 100);
-        post({ type: "seek_absolute_ms", position_ms: target });
+        seekAbsolute(target);
         showOsd(`${pct}%`);
       }
     });
@@ -3134,6 +3146,18 @@
 
   // ---- Rust -> JS Event Receiver ----
 
+  function applySnapshot(snapshot) {
+    const previous = state.snapshot;
+    state.snapshot = snapshot;
+    if (!previous) return;
+    const changed = previous.generation !== snapshot.generation;
+    // Never restore the pre-drag position onto the next file.
+    if (changed) endScrub();
+    if (changed || previous.seek_seq !== snapshot.seek_seq) {
+      el("toastStack").querySelectorAll(".toast.resume").forEach((node) => node.remove());
+    }
+  }
+
   window.__cineveilReceive = function (msg) {
     if (!msg || typeof msg !== "object") return;
     switch (msg.type) {
@@ -3149,7 +3173,7 @@
         } else {
           state.homeDirty = true;
         }
-        state.snapshot = msg.snapshot;
+        applySnapshot(msg.snapshot);
         state.queue = msg.queue || [];
         applyVisualSettings(state.settings);
         if (msg.initial_mode) setMode(msg.initial_mode, true);
@@ -3177,7 +3201,7 @@
         if (state.mode === "home" && state.homeTab === "library") renderHome();
         break;
       case "state":
-        state.snapshot = msg.snapshot;
+        applySnapshot(msg.snapshot);
         if (msg.queue) state.queue = msg.queue;
         if (msg.switch_to_player && state.mode !== "player") {
           setMode("player");
@@ -3234,11 +3258,13 @@
       case "notification":
         if (msg.notification.kind === "resume_available") {
           const pos = msg.notification.position_ms;
+          const snapshot = state.snapshot;
+          if (!snapshot || snapshot.current_location !== msg.notification.location) break;
           pushToast(`Resume from ${fmtTime(pos)}?`, {
             resume: true,
             actionLabel: "Resume",
             ttlMs: 9000,
-            onAction: () => post({ type: "seek_absolute_ms", position_ms: pos }),
+            onAction: () => seekAbsolute(pos, snapshot.generation, snapshot.seek_seq),
           });
         } else if (msg.notification.kind === "screenshot_saved") {
           const shotPath = msg.notification.path;
