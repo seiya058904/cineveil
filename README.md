@@ -11,7 +11,7 @@
 <p>
   <strong>A quiet cinema player for Windows.</strong><br />
   Native <code>libmpv</code> GPU playback paired with translucent Obsidian Glass controls<br />
-  that vanish while you watch — 100% offline.
+  that vanish while you watch — offline for local media, no telemetry.
 </p>
 
 <p>
@@ -173,9 +173,9 @@ Every control stays quiet until you reach for it—centered smoked-glass transpo
       <p>Aspect-preserving window presets (<kbd>Alt</kbd>+<kbd>1</kbd>–<kbd>4</kbd>), Always-on-Top PiP down to <code>420×260</code>, hardware media keys, sleep auto-pause &amp; flush, frame screenshots with native Explorer reveal, and reversible <code>HKCU</code> Open With.</p>
     </td>
     <td width="50%" valign="top">
-      <h3>100% Offline &amp; Security Hardened</h3>
+      <h3>Offline-First &amp; Security Hardened</h3>
       <p><sub>ZERO TELEMETRY · CWD-SAFE FFI · 0 UNSAFE IN CORE</sub></p>
-      <p>No network requests from the UI, zero <code>Command::new</code> invocations, CWD-safe <code>libmpv-2.dll</code> resolution, strict 16-hex thumbnail routes, and static tests blocking <code>innerHTML</code>/<code>eval</code>/<code>fetch</code>.</p>
+      <p>Local media plays completely offline with zero telemetry or background networking; stream URLs (including clipboard paste and network playlists) only use the network when you open them. Zero <code>Command::new</code> invocations, CWD-safe <code>libmpv-2.dll</code> resolution, strict 16-hex thumbnail routes, and static tests blocking <code>innerHTML</code>/<code>eval</code>/<code>fetch</code>.</p>
     </td>
   </tr>
 </table>
